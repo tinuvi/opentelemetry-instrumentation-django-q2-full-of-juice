@@ -16,7 +16,11 @@ permissions:
 jobs:
   e2e:
     name: Playwright tests (chromium + juice)
-    runs-on: ubuntu-latest
+    # Pinned: `playwright install --with-deps` only knows the system packages of
+    # the Ubuntu releases its version supports, and the Playwright in
+    # playwright/package-lock.json doesn't support the image `ubuntu-latest`
+    # points to now (26.04). Move this together with the Playwright version.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       COMPOSE_FILE: sample-project/docker-compose.yml
