@@ -12,6 +12,7 @@ from django_q.tasks import async_chain, async_iter, async_task
 from opentelemetry import baggage, trace
 from opentelemetry import context as context_api
 
+from tasks_app.models import async_task_imported_before_instrument, marking_broker_insert
 from tasks_app.tasks import TASK_REGISTRY
 
 _logger = logging.getLogger("tasks_app")
@@ -157,6 +158,43 @@ def enqueue_detached(request: HttpRequest) -> JsonResponse:
         context_api.detach(token)
 
     return JsonResponse({"task_id": task_id, "task": name})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def enqueue_early_import(request: HttpRequest) -> JsonResponse:
+    """
+    Enqueue through a reference to `async_task` that was imported before `instrument()` ran.
+
+    Every other endpoint calls the `async_task` this module imported, which is
+    the instrumentor's wrapper (Django loads the URLconf after
+    `AppConfig.ready()`). This one calls the name `tasks_app.models` bound
+    while Django was still loading apps — the provider's own function. What the
+    PRODUCER span looks like then depends on the provider: with a
+    `post_enqueue` signal it brackets the publish like any other; without one
+    it is the near-zero-duration fallback.
+
+    A `broker-insert` span is opened while the queue row is saved, so the
+    trace shows whether the PRODUCER span was current during the publish.
+    """
+    try:
+        body = json.loads(request.body or b"{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "invalid_json"}, status=400)
+
+    name = body.get("task")
+    if name not in TASK_REGISTRY:
+        return JsonResponse({"error": "unknown_task", "available": sorted(TASK_REGISTRY)}, status=400)
+
+    args = body.get("args", [])
+    kwargs = body.get("kwargs", {})
+    span_name = body.get("trigger_span", "HTTP POST /api/enqueue-early-import/")
+
+    with _tracer.start_as_current_span(span_name) as span, marking_broker_insert():
+        task_id = async_task_imported_before_instrument(TASK_REGISTRY[name], *args, **kwargs)
+        trace_id_hex = format(span.get_span_context().trace_id, "032x")
+
+    return JsonResponse({"task_id": task_id, "task": name, "trace_id": trace_id_hex})
 
 
 @csrf_exempt

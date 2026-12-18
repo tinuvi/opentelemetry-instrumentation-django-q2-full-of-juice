@@ -113,6 +113,7 @@ jobs:
           CI: 'true'
           JUICE_SAMPLE_PROJECT_URL: http://localhost:8001
           JAEGER_URL: http://localhost:16686
+          COLLECTOR_PROMETHEUS_URL: http://localhost:8889
         run: npm run test:juice
 
       - name: Dump compose logs on failure

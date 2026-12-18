@@ -13,9 +13,9 @@ Two variants share this project:
 - The **juice** stack (`juice-web` + `juice-worker`, behind the `juice` Docker
   Compose profile) builds from `Dockerfile.juice` and swaps upstream
   `django-q2` for the `django-q2-full-of-juice` PyPI fork — which adds the
-  `pre_chain_progress` / `post_chain_progress` signals the instrumentor relies
-  on for cross-link `async_chain` continuity. Activate it with
-  `docker compose --profile juice up`.
+  signals the instrumentor relies on for publish timing (`post_enqueue`) and
+  for cross-link `async_chain` continuity (`pre_chain_progress` /
+  `post_chain_progress`). Activate it with `docker compose --profile juice up`.
 
 ## Layout
 
@@ -87,6 +87,7 @@ docker compose down --volumes
 |--------|------------------|-----------------------------------------------------------------------------------|------------------------------------------|
 | GET    | `/health/`       | —                                                                                 | Compose healthcheck for the web service. |
 | POST   | `/api/enqueue/`  | `{"task": "<name>", "args": [...], "kwargs": {...}, "trigger_span": "<name>"}`    | Enqueue a registered task. Returns `{"task_id", "task", "trace_id"}`. |
+| POST   | `/api/enqueue-early-import/` | same as `/api/enqueue/`                                              | Enqueue through a reference to `async_task` bound before `instrument()` ran (see `tasks_app/models.py`). |
 
 `trigger_span` becomes the operation name of the HTTP root span — Playwright passes a
 unique value per scenario so it can query Jaeger for exactly that trace.

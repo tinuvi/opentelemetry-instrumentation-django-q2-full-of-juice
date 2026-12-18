@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - Unreleased
+
+### Added
+- Publish timing from the `pre_enqueue` / `post_enqueue` signal pair. When the installed `django_q` exposes `post_enqueue` ([`tinuvi/django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice) ≥ 0.4.0), the PRODUCER span opens on `pre_enqueue` and ends on `post_enqueue`, and `django_q2.publish.duration` is recorded there. Both signals fire inside `async_task`, so the publish is timed whichever reference to the function the caller holds — a module that ran `from django_q.tasks import async_task` before `instrument()` no longer gets a near-zero-duration span and no histogram point. Nested publishes (a task run inline in sync mode that enqueues another, the monitor enqueuing the next `async_chain` link) each pair their own two signals. Span name, kind and attributes, and the metric's name, unit and labels are unchanged.
+- Without `post_enqueue` (upstream `django-q2`, `django-q2-full-of-juice` < 0.4.0) nothing changes: the span and the histogram keep coming from the `async_task` wrapper, exactly as in 0.2.1.
+
+### Changed
+All of the following applies only when the installed `django_q` sends `post_enqueue`.
+- **Callers that hold a reference to `async_task` taken before `instrument()`** (the near-zero-duration fallback span until now):
+  - The PRODUCER span covers the publish and is the current context while it lasts. Spans created directly during the publish, such as the broker's `INSERT`, are now its children; they used to be its siblings. (The task run inline in sync mode already hung from it, through the carrier.)
+  - A failed enqueue ends the span with `ERROR` status and an `exception` event. The fallback span carried no status.
+  - `django_q2.publish.duration` gets a point for the call (`status="error"` on failure). There was none.
+  - `messaging.destination.name` is resolved as for calls that go through the wrapper: `task["cluster"]`, else the configured cluster name, else `"default"`. The fallback span reported `"default"` whenever the call named no cluster.
+- **Callers that go through the wrapper**: the span and the histogram now start at `pre_enqueue` instead of at the entry of `async_task`, so what the function does before the signal (building the task dict, `get_broker`) is no longer part of either, nor a child of the span.
+- **A call that fails before the instrumentor's `pre_enqueue` receiver sees it** (`async_task` raising before it sends the signal, a receiver connected earlier raising) is still reported by the wrapper with an `ERROR` span and a `status="error"` point, but the span is now created when the call ends. It used to be the current context during the call.
+- `pre_enqueue` receivers connected before `instrument()` run before the PRODUCER span exists: the current span there is the caller's. For calls that went through the wrapper it used to be the PRODUCER span. Receivers connected after `instrument()` see the PRODUCER span, as before.
+- The instrumentor's `post_enqueue` receiver is placed ahead of the receivers already connected to that signal, so a receiver that raises can't keep the span open. Other `post_enqueue` receivers run after the PRODUCER span has ended, with the caller's context current. A receiver that attaches a context of its own on `pre_enqueue` and detaches it on `post_enqueue` has to be connected before `instrument()` — see the README caveats.
+- The `async_task` wrapper stays installed and no longer opens the span in this mode. It puts the caller's context back when the call ends and closes a publish whose `post_enqueue` never arrived: that span ends without a status, no histogram point is recorded and a warning is logged.
+
+### Fixed
+- The package failed to import on Python 3.12 and 3.13 with a `SyntaxError`, since 0.2.0: an `except` clause listed two exception types without parentheses, which only Python 3.14 parses. The formatter now targets the oldest supported Python, and a test parses the package with that grammar.
+- The README presented zero-code activation through the `opentelemetry-instrument` CLI as working. It does not work, in this release or in the earlier ones: the CLI activates instrumentors before Django has loaded its apps, and this one fails there (`ImproperlyConfigured` or `AppRegistryNotReady`, depending on whether `DJANGO_SETTINGS_MODULE` is already in the environment). The README now says so and shows what to do instead (call `instrument()` from `AppConfig.ready()`, and set `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS=django_q2` when the process runs under the CLI). The behaviour itself is unchanged.
+- Constructing `DjangoQ2Instrumentor()` again no longer resets the state of the live instrumentation. `BaseInstrumentor` is a singleton whose `__init__` runs on every construction, so the documented `DjangoQ2Instrumentor().uninstrument()` teardown forgot that the chain-progress signals were connected and left their receivers behind, and any later `DjangoQ2Instrumentor()` dropped the resolved broker type, the worker name and the bookkeeping of the tasks in flight.
+
 ## [0.2.1] - 2026-07-17
 
 ### Changed

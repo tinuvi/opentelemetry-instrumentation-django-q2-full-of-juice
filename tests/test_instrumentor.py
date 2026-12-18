@@ -130,15 +130,15 @@ class ResolveBrokerTypeTests(TestCase):
         # A custom BROKER_CLASS dotted path overrides every other broker hint, so
         # users running a bespoke backend can identify it precisely on every span.
         with (
-            mock.patch.object(Conf, "BROKER_CLASS", "myapp.brokers.CustomBroker"),
+            mock.patch.object(Conf, "BROKER_CLASS", "myapp.brokers.CustomBroker", create=True),
             mock.patch.object(Conf, "ORM", "default"),
         ):
             self.assertEqual(_resolve_broker_type(), "myapp.brokers.CustomBroker")
 
     def test_iron_mq_wins_over_lower_priority_brokers(self):
         with (
-            mock.patch.object(Conf, "BROKER_CLASS", None),
-            mock.patch.object(Conf, "IRON_MQ", {"token": "x"}),
+            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
+            mock.patch.object(Conf, "IRON_MQ", {"token": "x"}, create=True),
             mock.patch.object(Conf, "ORM", "default"),
         ):
             self.assertEqual(_resolve_broker_type(), "iron_mq")
@@ -148,20 +148,20 @@ class ResolveBrokerTypeTests(TestCase):
         # truthy-but-not-dict value (e.g. someone setting `sqs=True`) doesn't slip
         # past the orm/redis fallback later in the chain.
         with (
-            mock.patch.object(Conf, "BROKER_CLASS", None),
-            mock.patch.object(Conf, "IRON_MQ", None),
-            mock.patch.object(Conf, "SQS", {"aws_access_key_id": "x"}),
+            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
+            mock.patch.object(Conf, "IRON_MQ", None, create=True),
+            mock.patch.object(Conf, "SQS", {"aws_access_key_id": "x"}, create=True),
             mock.patch.object(Conf, "ORM", "default"),
         ):
             self.assertEqual(_resolve_broker_type(), "sqs")
 
     def test_mongo_resolves_only_when_other_brokers_are_unset(self):
         with (
-            mock.patch.object(Conf, "BROKER_CLASS", None),
-            mock.patch.object(Conf, "IRON_MQ", None),
-            mock.patch.object(Conf, "SQS", None),
+            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
+            mock.patch.object(Conf, "IRON_MQ", None, create=True),
+            mock.patch.object(Conf, "SQS", None, create=True),
             mock.patch.object(Conf, "ORM", None),
-            mock.patch.object(Conf, "MONGO", "mongodb://localhost"),
+            mock.patch.object(Conf, "MONGO", "mongodb://localhost", create=True),
         ):
             self.assertEqual(_resolve_broker_type(), "mongo")
 
@@ -169,11 +169,11 @@ class ResolveBrokerTypeTests(TestCase):
         # If no broker hint is present at all, django-q2 picks redis. We mirror that
         # so the attribute is always populated for any reachable code path.
         with (
-            mock.patch.object(Conf, "BROKER_CLASS", None),
-            mock.patch.object(Conf, "IRON_MQ", None),
-            mock.patch.object(Conf, "SQS", None),
+            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
+            mock.patch.object(Conf, "IRON_MQ", None, create=True),
+            mock.patch.object(Conf, "SQS", None, create=True),
             mock.patch.object(Conf, "ORM", None),
-            mock.patch.object(Conf, "MONGO", None),
+            mock.patch.object(Conf, "MONGO", None, create=True),
         ):
             self.assertEqual(_resolve_broker_type(), "redis")
 

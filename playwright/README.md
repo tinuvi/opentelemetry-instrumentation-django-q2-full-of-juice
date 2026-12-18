@@ -41,11 +41,12 @@ docker compose down --volumes
 
 ### Juice-fork variant
 
-The instrumentor opportunistically connects to the two extra signals
-`django-q2-full-of-juice` adds (`pre_chain_progress` / `post_chain_progress`).
-A dedicated Playwright project — `juice` — exercises the cross-link chain
-continuity that those signals enable, against a separate sample stack built
-on the fork.
+The instrumentor opportunistically connects to the extra signals
+`django-q2-full-of-juice` adds (`post_enqueue`, `pre_chain_progress` /
+`post_chain_progress`). A dedicated Playwright project — `juice` — exercises
+what those signals enable (publish timing for every caller, cross-link chain
+continuity, attempt tracking, exception pass-through) against a separate
+sample stack built on the fork.
 
 ```bash
 # 1. Bring up upstream + juice stacks together (Jaeger + collector are shared)
@@ -87,9 +88,13 @@ playwright/
 │   ├── chain.spec.ts               # async_chain → decreasing django_q2.chain_length per layer (upstream caveat: links 2..N land in fresh traces)
 │   ├── iter.spec.ts                # async_iter → django_q2.iter_count on the umbrella task
 │   ├── baggage.spec.ts             # OTel baggage at HTTP edge survives the carrier round-trip
+│   ├── early-import.spec.ts        # async_task imported before instrument() → upstream fallback: PRODUCER ends before the broker call
 │   └── metrics.spec.ts             # django_q2.task.duration + django_q2.publish.duration histograms
 ├── tests-juice/                        # `juice` project — runs against the `django-q2-full-of-juice` stack
-│   └── chain-continuity.spec.ts    # async_chain cross-link continuity on one trace (juice-fork-only feature)
+│   ├── chain-continuity.spec.ts    # async_chain cross-link continuity on one trace (juice-fork-only feature)
+│   ├── early-import.spec.ts        # async_task imported before instrument() → PRODUCER brackets the broker call + publish histogram (pre_enqueue / post_enqueue pair)
+│   ├── exception-passthrough.spec.ts # exc_info on post_execute_in_worker → one exception event per cause link
+│   └── retry.spec.ts               # task["attempt"] → django_q2.attempt across re-deliveries
 ├── playwright.config.ts            # baseURL: $SAMPLE_PROJECT_URL (chromium) / $JUICE_SAMPLE_PROJECT_URL (juice)
 ├── tsconfig.json
 └── package.json
@@ -104,6 +109,7 @@ playwright/
 | `POST /api/enqueue-iter/` | `async_iter(func, [(args,), ...])` — exercises `django_q2.iter_count`. |
 | `POST /api/enqueue-detached/` | `async_task(...)` with the OTel context detached — producer becomes the trace root. Models schedulers / management commands. Body: `{ task, args?, kwargs? }` (no `trigger_span`). |
 | `POST /api/enqueue-with-baggage/` | Sets OTel baggage, then enqueues `read_baggage` — exercises carrier baggage propagation. |
+| `POST /api/enqueue-early-import/` | `async_task(...)` through a reference the sample bound before `instrument()` ran (`tasks_app/models.py`), with a `broker-insert` span opened while the queue row is saved. Body: `{ task, trigger_span, args?, kwargs? }`. |
 | `GET /health/` | Compose readiness probe. |
 
 `fullyParallel: false` + `workers: 1` keeps the harness honest — the sample has a
@@ -137,7 +143,7 @@ it. Within a run, test order does not matter: tests find their trace by `trace_i
 | `SAMPLE_PROJECT_URL`        | `http://localhost:8000`  | Where the upstream sample's web service is reachable (used by the `chromium` project). |
 | `JUICE_SAMPLE_PROJECT_URL`  | `http://localhost:8001`  | Where the juice-fork sample's web service is reachable (used by the `juice` project). |
 | `JAEGER_URL`                | `http://localhost:16686` | Where Jaeger's UI + Query API is reachable. Shared by both stacks. |
-| `COLLECTOR_PROMETHEUS_URL`  | `http://localhost:8889`  | Where the OTel collector exposes Prometheus-format metrics (used by `metrics.spec.ts`). |
+| `COLLECTOR_PROMETHEUS_URL`  | `http://localhost:8889`  | Where the OTel collector exposes Prometheus-format metrics (used by `metrics.spec.ts` and the juice `early-import.spec.ts`). |
 | `CI`                        | unset                    | Switches reporters to `html` + `github`, enables retries, forbids `test.only`. |
 
 ## CI

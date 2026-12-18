@@ -292,6 +292,18 @@ export async function enqueueDetached(
   return (await res.json()) as { task_id: string; task: string };
 }
 
+export async function enqueueEarlyImport(
+  request: APIRequestContext,
+  body: { task: string; trigger_span: string; args?: unknown[]; kwargs?: Record<string, unknown> },
+): Promise<{ task_id: string; task: string; trace_id: string }> {
+  // Enqueues through a reference to `async_task` that the sample imported
+  // before `instrument()` ran, and opens a `broker-insert` span while the
+  // queue row is saved. See `tasks_app.views.enqueue_early_import`.
+  const res = await request.post('/api/enqueue-early-import/', { data: body });
+  expect(res.ok(), `enqueue-early-import failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+  return (await res.json()) as { task_id: string; task: string; trace_id: string };
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
