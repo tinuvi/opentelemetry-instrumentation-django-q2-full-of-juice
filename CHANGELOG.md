@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-18
 
 ### Added
 - Publish timing from the `pre_enqueue` / `post_enqueue` signal pair. When the installed `django_q` exposes `post_enqueue` ([`tinuvi/django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice) ≥ 0.4.0), the PRODUCER span opens on `pre_enqueue` and ends on `post_enqueue`, and `django_q2.publish.duration` is recorded there. Both signals fire inside `async_task`, so the publish is timed whichever reference to the function the caller holds — a module that ran `from django_q.tasks import async_task` before `instrument()` no longer gets a near-zero-duration span and no histogram point. Nested publishes (a task run inline in sync mode that enqueues another, the monitor enqueuing the next `async_chain` link) each pair their own two signals. Span name, kind and attributes, and the metric's name, unit and labels are unchanged.
