@@ -22,26 +22,48 @@ def _carrier(trace_id: int, span_id: int, sampled: bool = True) -> dict[str, str
     return {"traceparent": f"00-{format(trace_id, '032x')}-{format(span_id, '016x')}-{flags}"}
 
 
+def _replace_fork_signals(replacement: type[Signal] | None) -> dict[str, Signal | None]:
+    """
+    Swap the chain-progress signals on `django_q.signals`; return what was there.
+
+    `replacement=Signal` installs fresh ones, `None` removes them. The suite also
+    runs against the fork itself, where the names already exist: the provider's
+    own signals are handed back so `_restore_fork_signals` can put them in place
+    again for the tests that follow in the same process.
+    """
+    replaced: dict[str, Signal | None] = {}
+    for name in _FORK_SIGNAL_NAMES:
+        replaced[name] = getattr(django_q_signals, name, None)
+        if replacement is not None:
+            setattr(django_q_signals, name, replacement())
+        elif hasattr(django_q_signals, name):
+            delattr(django_q_signals, name)
+    return replaced
+
+
+def _restore_fork_signals(replaced: dict[str, Signal | None]) -> None:
+    for name, original in replaced.items():
+        if original is not None:
+            setattr(django_q_signals, name, original)
+        elif hasattr(django_q_signals, name):
+            delattr(django_q_signals, name)
+
+
 class _ForkPresentMixin:
     """Adds/removes the juice-fork chain-progress signals on `django_q.signals`."""
 
     def _install_fork_signals(self) -> None:
-        for name in _FORK_SIGNAL_NAMES:
-            setattr(django_q_signals, name, Signal())
+        self._replaced_fork_signals = _replace_fork_signals(Signal)
 
     def _remove_fork_signals(self) -> None:
-        for name in _FORK_SIGNAL_NAMES:
-            if hasattr(django_q_signals, name):
-                delattr(django_q_signals, name)
+        _restore_fork_signals(self._replaced_fork_signals)
 
 
 class _ForkAbsentMixin:
     """Pre-clears the chain-progress signals so the fork-absent path runs."""
 
     def _ensure_fork_signals_absent(self) -> None:
-        for name in _FORK_SIGNAL_NAMES:
-            if hasattr(django_q_signals, name):
-                delattr(django_q_signals, name)
+        self._replaced_fork_signals = _replace_fork_signals(None)
 
 
 class ForkPresentInstrumentTests(_ForkPresentMixin, TestBase, TestCase):
@@ -165,11 +187,7 @@ class ForkAbsentInstrumentTests(_ForkAbsentMixin, TestBase, TestCase):
         self._ensure_fork_signals_absent()
 
     def tearDown(self):
-        # Be paranoid: some other test in the suite might re-install the attributes
-        # while this one runs. Clear again to keep failures from cross-contaminating.
-        for name in _FORK_SIGNAL_NAMES:
-            if hasattr(django_q_signals, name):
-                delattr(django_q_signals, name)
+        _restore_fork_signals(self._replaced_fork_signals)
         super().tearDown()
 
     def test_instrument_does_not_raise_when_signals_absent(self):

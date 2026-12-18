@@ -23,6 +23,28 @@ def boom() -> None:
     raise RuntimeError("boom!")
 
 
+def early_import_probe(payload: str) -> str:
+    """
+    Do nothing, under a name only `/api/enqueue-early-import/` enqueues.
+
+    The publish histogram is labelled by function, not by task. A dedicated
+    function is what lets an E2E spec tell that a sample came from that
+    endpoint's enqueue and not from another spec's `noop`.
+    """
+    return payload
+
+
+def early_import_witness(payload: str) -> str:
+    """
+    Do nothing, under a name only one E2E spec enqueues, through `/api/enqueue/`.
+
+    Its publish sample reaching the metrics backend shows that the web process
+    has exported what it recorded up to that enqueue — which is what lets the
+    spec assert that an earlier enqueue recorded nothing.
+    """
+    return payload
+
+
 def chained_failure() -> None:
     """
     Raise a `RuntimeError` whose `__cause__` is a `ValueError`.
@@ -142,6 +164,8 @@ TASK_REGISTRY = {
     "noop": "tasks_app.tasks.noop",
     "add": "tasks_app.tasks.add",
     "boom": "tasks_app.tasks.boom",
+    "early_import_probe": "tasks_app.tasks.early_import_probe",
+    "early_import_witness": "tasks_app.tasks.early_import_witness",
     "chained_failure": "tasks_app.tasks.chained_failure",
     "retry_boom": "tasks_app.tasks.retry_boom",
     "cascade_two": "tasks_app.tasks.cascade_two",

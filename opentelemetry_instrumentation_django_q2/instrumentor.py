@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextvars
 import logging
 from collections.abc import Collection
+from dataclasses import dataclass
+from time import time_ns
 from timeit import default_timer
 from typing import Any
 
@@ -89,11 +91,107 @@ _RESOLVED_DESTINATION: contextvars.ContextVar[str | None] = contextvars.ContextV
 )
 
 
+@dataclass(eq=False, slots=True)
+class _OpenPublish:
+    """
+    A publish opened on `pre_enqueue` and waiting for its `post_enqueue`.
+
+    Kept here and not in the task dict: the dict is what django-q2 signs and
+    ships, and every `pre_enqueue` receiver after ours would see (and could
+    snapshot) whatever we added to it.
+    """
+
+    # The dict `pre_enqueue` received. `post_enqueue` hands over the very same
+    # object, and that identity (`is`) is what pairs the two signals — nothing
+    # inside the dict, which another receiver may rewrite in between. Set to
+    # None once the publish leaves the stack: a copy of the context taken while
+    # the publish was open still holds this entry, and must not keep the task's
+    # arguments alive through it.
+    task: Any
+    # `task["id"]` as it was on `pre_enqueue`, for log lines.
+    task_id: Any
+    span: Any
+    # The context that was current before `pre_enqueue`, the one attached there
+    # (the span's) and the token that goes from the second back to the first.
+    previous_context: Any
+    context: Any
+    token: Any
+    start_time: float
+    func_repr: str
+    destination: str
+
+
+@dataclass(eq=False, slots=True)
+class _GuardedCall:
+    """
+    What the two signal receivers tell the `async_task` wrapper about the call it is guarding.
+
+    The wrapper has to report a call that failed without our `pre_enqueue`
+    receiver opening a publish for it, and it never sees the task dict, so it
+    can't ask "was *this* task opened?" directly.
+    """
+
+    # Our `pre_enqueue` receiver opened a publish while this was the innermost
+    # guarded call. That is this call's own publish, unless a receiver that
+    # runs before ours enqueued another task through a reference that bypasses
+    # the wrapper — the case the next field settles.
+    opened: bool = False
+    # The exceptions that a `post_enqueue` reported for tasks we hold no
+    # publish for: calls that failed after sending `pre_enqueue` but before our
+    # receiver saw them. One is forgotten again when a publish we did open ends
+    # with that very exception — then it was raised by a nested call and
+    # travelled out through one that has its span. Compared by identity with
+    # the exception leaving the guarded call; held only while the call lasts.
+    unopened_failures: tuple[BaseException, ...] = ()
+    # The tasks our `pre_enqueue` receiver started a span for and then could
+    # not open a publish for (it failed or was interrupted in between). Their
+    # span exists, so their `post_enqueue`, which finds no publish, isn't an
+    # unreported call.
+    spans_started_for: tuple[Any, ...] = ()
+    # Set when the guarded call ends. An interruption at the very edges of the
+    # wrapper can leave `_GUARDED_CALL` pointing at a call that is over: the
+    # receivers must not report to it. Nobody reads it anymore, and what they
+    # left there would pile up for as long as the thread lives.
+    over: bool = False
+
+
+# Publishes that are open in the current context, innermost last. A stack
+# because publishes nest: in sync mode the task runs inline between the two
+# signals, and a task that enqueues another fires `pre(outer)`, `pre(inner)`,
+# `post(inner)`, `post(outer)`. A ContextVar because the entries hold context
+# tokens, which are only valid in the context that created them — each thread
+# (and each greenlet, each asyncio task) gets its own stack, the same way it
+# gets its own OpenTelemetry context. The value is an immutable tuple, replaced
+# on every push and pop, so a context copied mid-publish never shares a mutable
+# stack.
+_OPEN_PUBLISHES: contextvars.ContextVar[tuple[_OpenPublish, ...]] = contextvars.ContextVar(
+    "_otel_django_q2_open_publishes",
+    default=(),
+)
+
+# The innermost `async_task` call that is running through the wrapper in the
+# current context, if any — see `_guard_async_task`.
+_GUARDED_CALL: contextvars.ContextVar[_GuardedCall | None] = contextvars.ContextVar(
+    "_otel_django_q2_guarded_call",
+    default=None,
+)
+
+
 class DjangoQ2Instrumentor(BaseInstrumentor):
     """Connect django-q2's signals to OpenTelemetry spans (producer / consumer)."""
 
     def __init__(self):
         super().__init__()
+        # `BaseInstrumentor` is a singleton: `DjangoQ2Instrumentor()` returns the
+        # same object every time, and Python then runs `__init__` on it again.
+        # Without this guard a second `DjangoQ2Instrumentor()` — the
+        # `DjangoQ2Instrumentor().uninstrument()` teardown, or a second
+        # `AppConfig` calling `instrument()` — would reset the state of the live
+        # instrumentation below: which signals are connected, the broker type,
+        # the worker name, the bookkeeping of tasks in flight.
+        if getattr(self, "_state_initialized", False):
+            return
+        self._state_initialized = True
         # Per-task start time keyed by task id. Populated in _on_pre_execute and
         # drained in _on_post_execute_in_worker so the histogram records real
         # consumer-side wall time (the user's function call, not the worker loop).
@@ -123,6 +221,11 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # signals are importable. Lets `_uninstrument()` skip a disconnect that
         # would raise on upstream django-q2 (where the signals don't exist).
         self._chain_signals_connected: bool = False
+        # Flipped True in `_instrument()` iff the installed `django_q` exposes
+        # `post_enqueue`. While True the PRODUCER span and the publish histogram
+        # come from the `pre_enqueue` / `post_enqueue` pair; while False they
+        # come from the `async_task` wrapper, as they always did.
+        self._enqueue_signals_connected: bool = False
 
     def instrumentation_dependencies(self) -> Collection[str]:
         return _instruments
@@ -169,27 +272,70 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
             unit="s",
             description="Wall-clock time spent running a django-q2 task in the worker.",
         )
-        # Producer-side counterpart. Recorded from the async_task wrap so it sees
-        # the same span the PRODUCER kind covers — broker.enqueue + signing roundtrip
-        # in async mode, full inline run in sync mode. Celery records only the
-        # consumer-side; we expose both so operators can spot a slow broker
-        # (publish.duration high, task.duration normal) vs slow workers.
+        # Producer-side counterpart. Recorded where the PRODUCER span ends (on
+        # `post_enqueue`, or in the async_task wrap when the installed django_q
+        # has no such signal) so it covers what the span covers — broker.enqueue +
+        # signing roundtrip in async mode, full inline run in sync mode. Celery
+        # records only the consumer-side; we expose both so operators can spot a
+        # slow broker (publish.duration high, task.duration normal) vs slow workers.
         self._task_publish_duration_histogram = meter.create_histogram(
             name=_PUBLISH_DURATION_METRIC,
             unit="s",
             description="Wall-clock time spent publishing a django-q2 task from the producer.",
         )
 
-        # Wrap the public entry point so the PRODUCER span brackets the full call,
-        # including `broker.enqueue(...)`. pre_enqueue alone would give us a span
-        # with ~0 duration since django-q2 has no post_enqueue signal.
-        wrap_function_wrapper("django_q.tasks", "async_task", self._wrap_async_task)
-
         # Resolve the broker backend once. django-q2 has a single broker per
         # cluster, so this never changes after Q_CLUSTER is loaded.
         self._broker_type = _resolve_broker_type()
 
-        pre_enqueue.connect(self._on_pre_enqueue, weak=False)
+        # Two ways to bracket the publish, picked by what the installed
+        # `django_q` offers:
+        #
+        # - `post_enqueue` exists (`tinuvi/django-q2-full-of-juice` >= 0.4.0). It
+        #   pairs with `pre_enqueue`: both fire inside `async_task`, around the
+        #   signing and the broker call. The PRODUCER span opens on the first and
+        #   closes on the second, whichever reference to `async_task` the caller
+        #   holds — a module that ran `from django_q.tasks import async_task`
+        #   before `instrument()` is timed like any other.
+        # - It doesn't (upstream django-q2, older fork releases): `ImportError`
+        #   is the expected outcome there. `pre_enqueue` alone would give a span
+        #   with ~0 duration, so the span comes from the wrapper and `pre_enqueue`
+        #   only enriches it.
+        try:
+            # pyrefly: ignore  # missing-module-attribute
+            from django_q.signals import post_enqueue
+        except ImportError:
+            post_enqueue = None
+        if post_enqueue is not None:
+            # Connected, and the mode settled, before the wrapper below can be
+            # called: a call that found the wrapper in place but the mode still
+            # undecided would open a span there and a second one here.
+            #
+            # The two receivers sit as close to the publish as connection order
+            # allows. `pre_enqueue`: last among the receivers connected so far,
+            # which is where `connect` puts it. `post_enqueue`: moved ahead of
+            # them. So their work stays out of the measured interval, and one
+            # that brackets the publish with a context of its own (attach on
+            # `pre_enqueue`, detach on `post_enqueue`) wraps around ours
+            # instead of crossing it. Being first on `post_enqueue` is also
+            # what keeps another receiver from skipping the close: the signal
+            # is dispatched with `send_robust`, which stops an `Exception` in
+            # one receiver from reaching the next, but not a `BaseException`
+            # (a `gevent.Timeout`, an interrupt).
+            #
+            # The receiver that closes is connected before the one that opens:
+            # a publish another thread makes between the two connections is
+            # then left alone, instead of opened with nothing there to close it.
+            _connect_ahead_of_other_receivers(post_enqueue, self._on_post_enqueue)
+            pre_enqueue.connect(self._on_pre_enqueue_open_publish, weak=False)
+            self._enqueue_signals_connected = True
+
+        # Wrap the public entry point. What the wrapper does depends on the mode
+        # settled above — see `_wrap_async_task`.
+        wrap_function_wrapper("django_q.tasks", "async_task", self._wrap_async_task)
+
+        if post_enqueue is None:
+            pre_enqueue.connect(self._on_pre_enqueue, weak=False)
         pre_execute.connect(self._on_pre_execute, weak=False)
         post_execute_in_worker.connect(self._on_post_execute_in_worker, weak=False)
         post_spawn.connect(self._on_post_spawn, weak=False)
@@ -225,6 +371,27 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
 
         unwrap(django_q.tasks, "async_task")
         pre_enqueue.disconnect(self._on_pre_enqueue)
+        if self._enqueue_signals_connected:
+            # The receiver that opens goes first, as it was connected last: a
+            # publish another thread makes meanwhile is never opened with
+            # nothing left to close it.
+            pre_enqueue.disconnect(self._on_pre_enqueue_open_publish)
+            # Same defensive guard as the chain-progress signals below.
+            try:
+                # pyrefly: ignore  # missing-module-attribute
+                from django_q.signals import post_enqueue
+
+                post_enqueue.disconnect(self._on_post_enqueue)
+            except ImportError:
+                pass
+            self._enqueue_signals_connected = False
+        # With `post_enqueue` disconnected nothing would close a publish that is
+        # open right now, so close the ones this context holds. A publish open
+        # in another thread can't be reached from here (a ContextVar is only
+        # visible from its own context): one made through the wrapper is closed
+        # by the wrapper when its call ends, one that bypassed it stays open.
+        # Tearing down while other threads are enqueuing is on the caller.
+        self._abandon_open_publishes(0, restore_context=True)
         pre_execute.disconnect(self._on_pre_execute)
         post_execute_in_worker.disconnect(self._on_post_execute_in_worker)
         post_spawn.disconnect(self._on_post_spawn)
@@ -256,6 +423,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         _logger.debug("DjangoQ2Instrumentor uninstrumented")
 
     def _wrap_async_task(self, wrapped, instance, args, kwargs):
+        if self._enqueue_signals_connected:
+            return self._guard_async_task(wrapped, args, kwargs)
         # args[0] is `func` — see django_q.tasks.async_task signature.
         func = args[0] if args else kwargs.get("func")
         func_repr = describe_func(func)
@@ -302,6 +471,100 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
                 },
             )
 
+    def _guard_async_task(self, wrapped, args, kwargs):
+        """
+        Run `async_task` while the `pre_enqueue` / `post_enqueue` pair owns the PRODUCER span.
+
+        Opening a span here as well would double it and the histogram point.
+        What is left for the wrapper is what the two signals can't give:
+
+        - A guaranteed exit. `post_enqueue` can go missing (an exception raised
+          asynchronously while the signal is being dispatched, a receiver that
+          another library placed ahead of ours), and a receiver that detaches a
+          context of its own after ours has run can bring ours back. Whatever
+          happened in between, when the call ends the context is the one it
+          started with and the publishes it opened are closed.
+        - A call that fails without reaching our `pre_enqueue` handler:
+          `async_task` raised before sending the signal, or a receiver ahead
+          of ours did. No signal reports that one, so the wrapper keeps doing
+          it — see `_report_failure_before_pre_enqueue`. The two receivers
+          leave what it needs to tell such a call in `_GuardedCall`.
+
+        A caller that holds a reference taken before `instrument()` doesn't
+        pass through here. Its publish is opened and closed by the two signals
+        all the same; only this safety net is missing.
+        """
+        open_before = len(_OPEN_PUBLISHES.get())
+        enclosing_call = _GUARDED_CALL.get()
+        call = _GuardedCall()
+        start_time_ns = time_ns()
+        start_time = default_timer()
+        token = None
+        failure: BaseException | None = None
+        try:
+            # Inside the `try`: once the call is announced to the receivers,
+            # the `finally` below takes the announcement back, whatever
+            # interrupts the lines in between.
+            _GUARDED_CALL.set(call)
+            # Attaching the context that is already current changes nothing now, and
+            # yields the token that puts it back when the call ends.
+            token = context_api.attach(context_api.get_current())
+            return wrapped(*args, **kwargs)
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            try:
+                # The caller's context first: the span of the report below has
+                # to hang from it, not from something the call left attached.
+                if token is not None:
+                    context_api.detach(token)
+                _GUARDED_CALL.set(enclosing_call)
+                self._abandon_open_publishes(open_before, restore_context=False)
+                if failure is not None and (
+                    not call.opened or any(noted is failure for noted in call.unopened_failures)
+                ):
+                    self._report_failure_before_pre_enqueue(args, kwargs, failure, start_time_ns, start_time)
+            finally:
+                # The exception holds this frame through its traceback.
+                failure = None
+                call.over = True
+                call.unopened_failures = ()
+                call.spans_started_for = ()
+
+    def _report_failure_before_pre_enqueue(
+        self,
+        args: tuple,
+        kwargs: dict,
+        exc: BaseException,
+        start_time_ns: int,
+        start_time: float,
+    ) -> None:
+        # The span and the histogram point the wrapper has always produced for
+        # such a call — the static attributes only, since no task dict was seen
+        # — created now that the call is over. Doesn't raise an `Exception`: it
+        # runs in the wrapper's `finally`, where one would replace the caller's.
+        try:
+            duration = max(default_timer() - start_time, 0.0)
+            func_repr = describe_func(args[0] if args else kwargs.get("func"))
+            span = self._tracer.start_span(
+                f"async_task/{func_repr}",
+                kind=trace.SpanKind.PRODUCER,
+                start_time=start_time_ns,
+            )
+            self._set_messaging_basics(span, _PRODUCER_OP, kwargs.get("cluster"), func_repr)
+            _end_span(span, exc)
+            self._task_publish_duration_histogram.record(
+                duration,
+                attributes={
+                    MESSAGING_DESTINATION_NAME: kwargs.get("cluster") or _DEFAULT_DESTINATION,
+                    "django_q2.func": func_repr,
+                    "status": _STATE_ERROR,
+                },
+            )
+        except Exception:
+            _logger.exception("Failed to report an async_task call that failed before pre_enqueue")
+
     def _on_pre_enqueue(self, sender: Any, task: dict, **_: Any) -> None:
         active = _ACTIVE_PRODUCER_SPAN.get()
         if active is not None:
@@ -337,6 +600,215 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
                 self._inject_carrier(task)
         finally:
             span.end()
+
+    def _on_pre_enqueue_open_publish(self, sender: Any, task: dict, **_: Any) -> None:
+        # `pre_enqueue` receiver used when the installed django_q also sends
+        # `post_enqueue`. Opens the PRODUCER span and makes it the current
+        # context, so the carrier injected below points at it and whatever runs
+        # until `post_enqueue` (signing, the broker's INSERT, the inline run in
+        # sync mode) lands under it.
+        span = None
+        token = None
+        previous_context = None
+        context = None
+        publish = None
+        call = _guarded_call()
+        try:
+            func_repr = describe_func(task.get("func"))
+            task_id = task.get("id")
+            # Same resolution as the wrapper path: the caller's cluster, else the
+            # configured Q_CLUSTER name (what the consumer side will report),
+            # else the "default" sentinel. Span and histogram share the value.
+            destination = task.get("cluster") or _read_configured_cluster_name() or _DEFAULT_DESTINATION
+            previous_context = context_api.get_current()
+            if call is not None:
+                # Said before the span exists: once it does, the call has its
+                # PRODUCER span whatever becomes of it, and the wrapper must
+                # not report the call a second time. Should no span come out
+                # of this, the `post_enqueue` that follows finds no publish
+                # and says so (`unopened_failures`).
+                call.opened = True
+            # As little as possible between the span and its place on the
+            # stack: from there on `post_enqueue` closes it, whatever happens.
+            span = self._tracer.start_span(
+                f"async_task/{func_repr}",
+                kind=trace.SpanKind.PRODUCER,
+            )
+            start_time = default_timer()
+            context = trace.set_span_in_context(span, previous_context)
+            token = context_api.attach(context)
+            publish = _OpenPublish(
+                task=task,
+                task_id=task_id,
+                span=span,
+                previous_context=previous_context,
+                context=context,
+                token=token,
+                start_time=start_time,
+                func_repr=func_repr,
+                destination=destination,
+            )
+            _OPEN_PUBLISHES.set((*_OPEN_PUBLISHES.get(), publish))
+        except BaseException as exc:
+            if publish not in _OPEN_PUBLISHES.get():
+                # No publish on the stack (it wasn't created, or wasn't pushed),
+                # so no `post_enqueue` will find one: undo here what was done,
+                # or the context stays attached and the span never ends.
+                # (Interrupted right after the push, the publish is left as it
+                # is: `post_enqueue` closes it.)
+                if token is not None:
+                    context_api.detach(token)
+                elif context is not None and previous_context is not None and context_api.get_current() is context:
+                    # Interrupted between the attach and its token reaching us.
+                    context_api.attach(previous_context)
+                if span is not None:
+                    span.end()
+                    if call is not None:
+                        call.spans_started_for = (*call.spans_started_for, task)
+            if not isinstance(exc, Exception):
+                raise
+            # `pre_enqueue` is dispatched with `send`: raising would fail the
+            # caller's enqueue over a tracing problem.
+            _logger.exception("Failed to open the PRODUCER span for task %s", _task_id_of(task))
+            return
+        try:
+            # The publish is open; the rest describes it and hands the context
+            # on. A failure here doesn't cost the span or the histogram point:
+            # `post_enqueue` closes the publish all the same. Something that
+            # isn't an `Exception` goes on to the caller, and `post_enqueue`
+            # reports it like any other failure of the enqueue.
+            self._set_messaging_basics(span, _PRODUCER_OP, destination, func_repr)
+            self._apply_task_attributes(span, task)
+            _stash_timeout(task)
+            self._inject_carrier(task)
+        except Exception:
+            _logger.exception("Failed to describe the PRODUCER span of task %s", _task_id_of(task))
+
+    def _on_post_enqueue(self, sender: Any, task: dict, exc_info: Any = None, **_: Any) -> None:
+        # `exc_info` is `None` when `async_task` is about to return, or the
+        # `sys.exc_info()` triple of the exception that is about to leave it —
+        # same convention as `post_execute_in_worker`. In sync mode that is any
+        # exception leaving the inline run, a later chain link's included: the
+        # same reading the wrapper's span has always had.
+        released = False
+        try:
+            exc = _live_exception_from(exc_info)
+            open_publishes = _OPEN_PUBLISHES.get()
+            index = _index_of_open_publish(open_publishes, task)
+            if index is None:
+                # `pre_enqueue` never reached us for this task: an earlier
+                # receiver raised (django-q2 still sends `post_enqueue` then),
+                # or the instrumentor was connected between the two signals.
+                # Nothing was opened, so there is nothing to close.
+                released = True
+                call = _guarded_call()
+                if (
+                    call is not None
+                    and exc is not None
+                    and not any(started is task for started in call.spans_started_for)
+                ):
+                    call.unopened_failures = (*call.unopened_failures, exc)
+                _logger.debug("post_enqueue had no open publish for task %s; skipping", _task_id_of(task))
+                return
+            publish = open_publishes[index]
+            duration = max(default_timer() - publish.start_time, 0.0)
+            try:
+                # Bookkeeping first: the context goes back to what it was
+                # before `pre_enqueue` and the publish leaves the stack. Ending
+                # a span may export it and logging may write somewhere; if
+                # either blocks and is interrupted there (a `gevent.Timeout`),
+                # nothing is left attached.
+                _release_publish(open_publishes, index)
+            finally:
+                # Off the stack, the publish is out of reach for everything
+                # else that closes one (the wrapper, `uninstrument()`): its
+                # span is ended from here or never, also when the release was
+                # interrupted on its way out.
+                if publish not in _OPEN_PUBLISHES.get():
+                    released = True
+                    try:
+                        call = _guarded_call()
+                        if call is not None and exc is not None:
+                            call.unopened_failures = tuple(
+                                noted for noted in call.unopened_failures if noted is not exc
+                            )
+                        # Whatever sat above the match was opened during this
+                        # publish and never closed — pairs nest, so its
+                        # `post_enqueue` isn't coming.
+                        self._end_abandoned_publishes(open_publishes[index + 1 :])
+                    finally:
+                        self._end_publish(publish, duration, exc)
+        finally:
+            if not released:
+                # Interrupted before the publish left the stack.
+                self._release_interrupted_publish(task)
+
+    def _release_interrupted_publish(self, task: dict) -> None:
+        open_publishes = _OPEN_PUBLISHES.get()
+        index = _index_of_open_publish(open_publishes, task)
+        if index is None:
+            return
+        _release_publish(open_publishes, index)
+        self._end_abandoned_publishes(open_publishes[index:])
+
+    def _end_publish(self, publish: _OpenPublish, duration: float, exc: BaseException | None) -> None:
+        try:
+            _end_span(publish.span, exc)
+        finally:
+            self._task_publish_duration_histogram.record(
+                duration,
+                attributes={
+                    MESSAGING_DESTINATION_NAME: publish.destination,
+                    "django_q2.func": publish.func_repr,
+                    # The histogram does count a `BaseException`: the publish
+                    # didn't complete, whatever the reason.
+                    "status": _STATE_SUCCESS if exc is None else _STATE_ERROR,
+                },
+            )
+
+    def _abandon_open_publishes(self, keep: int, *, restore_context: bool) -> None:
+        """
+        Close every publish of this context but the first `keep`, without its `post_enqueue`.
+
+        Their outcome is unknown, so the spans end with no status and no
+        histogram point is recorded. Doesn't raise an `Exception`: it runs in a
+        `finally` of the `async_task` wrapper, where one would replace the
+        caller's own.
+
+        `restore_context` is False when the caller has put the context back
+        itself (the wrapper, with a token of its own). When True, each
+        publish's token is used only while its own context is still the current
+        one: `detach` puts back whatever was current before the matching
+        `attach`, in any order, so once something else moved the context (an
+        enclosing scope that ended, or one still open on top) rewinding would
+        bring a finished scope back or drop a live one.
+        """
+        open_publishes = _OPEN_PUBLISHES.get()
+        if len(open_publishes) <= keep:
+            return
+        abandoned = open_publishes[keep:]
+        # Bookkeeping before anything that can block, as in `_on_post_enqueue`.
+        if restore_context:
+            for publish in reversed(abandoned):
+                if context_api.get_current() is publish.context:
+                    context_api.detach(publish.token)
+        _OPEN_PUBLISHES.set(open_publishes[:keep])
+        for publish in abandoned:
+            publish.task = None
+        self._end_abandoned_publishes(abandoned)
+
+    def _end_abandoned_publishes(self, abandoned: tuple[_OpenPublish, ...]) -> None:
+        # Innermost first, the order their own `post_enqueue` would have ended them.
+        for publish in reversed(abandoned):
+            try:
+                _logger.warning(
+                    "Closing the PRODUCER span of task %s without an outcome: "
+                    "its post_enqueue signal did not arrive, or was not handled to the end",
+                    publish.task_id,
+                )
+                publish.span.end()
+            except Exception:
+                _logger.exception("Failed to close the PRODUCER span of task %s", publish.task_id)
 
     def _set_messaging_basics(self, span, op_type: str, destination: str | None, func_repr: str) -> None:
         """Fields known at span-open time: system / op_type / destination / func."""
@@ -600,6 +1072,99 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         _logger.debug("django-q2 worker process spawned: %s", proc_name)
 
 
+def _connect_ahead_of_other_receivers(signal: Any, receiver: Any) -> None:
+    """
+    Connect `receiver` to `signal` and put it ahead of the receivers already connected.
+
+    Django calls receivers in the order of `Signal.receivers` and has no public
+    way to pick a position, hence the reach into that list. Should its layout
+    change, the receiver stays where `connect` put it — the order every other
+    receiver gets.
+    """
+    signal.connect(receiver, weak=False)
+    try:
+        with signal.lock:
+            receivers = signal.receivers
+            for position, entry in enumerate(receivers):
+                # `(lookup_key, receiver, ...)`: the tail of the tuple differs
+                # between Django versions, the receiver's place doesn't.
+                if entry[1] == receiver:
+                    receivers.insert(0, receivers.pop(position))
+                    break
+            signal.sender_receivers_cache.clear()
+    except Exception:
+        _logger.debug("Could not move the receiver ahead of the others; it keeps its connection order", exc_info=True)
+
+
+def _guarded_call() -> _GuardedCall | None:
+    """Return the guarded call the two receivers report to: the innermost one of this context, while it lasts."""
+    call = _GUARDED_CALL.get()
+    if call is None or call.over:
+        return None
+    return call
+
+
+def _task_id_of(task: Any) -> Any:
+    """Return `task["id"]` for a log line, tolerating a task that isn't a dict."""
+    try:
+        return task.get("id")
+    except Exception:
+        return None
+
+
+def _index_of_open_publish(open_publishes: tuple[_OpenPublish, ...], task: Any) -> int | None:
+    """
+    Return the position of the publish that `pre_enqueue` opened for `task`, or None.
+
+    `post_enqueue` hands over the very dict `pre_enqueue` received, so the two
+    are paired by that object and by nothing in it. Searched from the innermost
+    entry outwards.
+    """
+    if task is None:
+        # Entries that left the stack hold None; one can still sit in a stack
+        # that a copy of the context took along.
+        return None
+    for index in range(len(open_publishes) - 1, -1, -1):
+        if open_publishes[index].task is task:
+            return index
+    return None
+
+
+def _release_publish(open_publishes: tuple[_OpenPublish, ...], index: int) -> None:
+    """
+    Put back the context that was current before the publish at `index`; drop it, and all above it, from the stack.
+
+    Leaves the context as leaving `trace.use_span` does on the wrapper path:
+    both signals come from the same `async_task` call, so whatever was attached
+    since `pre_enqueue` and is still there was left behind, and goes with it.
+
+    Safe to run again for a publish whose release was interrupted halfway: the
+    token is only used while there is something to undo, and it is used before
+    the entry leaves the stack, so a second pass still finds the entry.
+    """
+    publish = open_publishes[index]
+    if context_api.get_current() is not publish.previous_context:
+        context_api.detach(publish.token)
+    _OPEN_PUBLISHES.set(open_publishes[:index])
+    for dropped in open_publishes[index:]:
+        dropped.task = None
+
+
+def _end_span(span: Any, exc: BaseException | None) -> None:
+    """
+    End `span` the way `trace.use_span(span, end_on_exit=True)` does on the wrapper path.
+
+    `Exception` only, as `use_span`: a bare `BaseException` (`GeneratorExit`,
+    an interrupt) isn't an error of the publish.
+    """
+    try:
+        if isinstance(exc, Exception) and span.is_recording():
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR, description=f"{type(exc).__name__}: {exc}"))
+    finally:
+        span.end()
+
+
 def _is_positive_int(value: Any) -> bool:
     # bool is a subclass of int in Python — defensively exclude it so a stray
     # `timeout=True` doesn't land as a 1-second budget.
@@ -748,7 +1313,7 @@ def _live_exception_from(exc_info: Any) -> BaseException | None:
         return None
     try:
         exc = exc_info[1]
-    except TypeError, IndexError:
+    except (TypeError, IndexError):
         return None
     return exc if isinstance(exc, BaseException) else None
 

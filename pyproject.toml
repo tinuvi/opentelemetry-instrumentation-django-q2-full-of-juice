@@ -75,7 +75,7 @@ opentelemetry-test-utils = ">=0.62b1,<1.0"
 
 [tool.ruff]
 line-length = 120
-target-version = "py314"
+target-version = "py312"
 extend-exclude = ["scripts", ".github/workflows"]
 
 [tool.ruff.lint]
@@ -102,7 +102,7 @@ ignore = [
 bad-override-param-name = false
 
 [tool.pyrefly]
-python-version = "3.14"
+python-version = "3.12"
 project-includes = ["opentelemetry_instrumentation_django_q2"]
 project-excludes = [
     "**/migrations/**",

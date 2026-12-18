@@ -11,6 +11,7 @@ from opentelemetry.test.test_base import TestBase
 
 from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
 from opentelemetry_instrumentation_django_q2.utils import OTEL_CARRIER_KEY
+from tests.provider import ProviderWithoutPostEnqueue, ProviderWithPostEnqueue, send_post_enqueue
 
 
 def async_task(*args, **kwargs):
@@ -19,7 +20,7 @@ def async_task(*args, **kwargs):
     return django_q.tasks.async_task(*args, **kwargs)
 
 
-class ProducerSpanLifecycleTests(TestBase, TestCase):
+class ProducerSpanLifecycleTests(ProviderWithoutPostEnqueue, TestBase, TestCase):
     """
     PRODUCER span lifecycle is owned by the async_task wrap.
 
@@ -197,7 +198,7 @@ class ProducerSpanLifecycleTests(TestBase, TestCase):
         self.assertIn("add", producer.attributes["django_q2.func"])
 
 
-class PreEnqueueHandlerTests(TestBase):
+class PreEnqueueHandlerTests(ProviderWithoutPostEnqueue, TestBase):
     """
     Narrow tests for the pre_enqueue handler in isolation.
 
@@ -245,7 +246,7 @@ class PreEnqueueHandlerTests(TestBase):
         self.assertIn("traceparent", task[OTEL_CARRIER_KEY])
 
 
-class ProducerExtraAttributeTests(TestBase):
+class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
     """
     The `django_q2.*` attribute pack.
 
@@ -398,3 +399,21 @@ class ProducerExtraAttributeTests(TestBase):
             "django_q2.attempt",
         ):
             self.assertNotIn(key, span.attributes)
+
+
+class ProducerSpanLifecycleWithPostEnqueueTests(ProviderWithPostEnqueue, ProducerSpanLifecycleTests):
+    """
+    The same assertions, with the span owned by the `pre_enqueue` / `post_enqueue` pair.
+
+    Name, kind, attributes, carrier and what the span brackets must not depend
+    on which of the two opens and closes it.
+    """
+
+
+class ProducerExtraAttributeWithPostEnqueueTests(ProviderWithPostEnqueue, ProducerExtraAttributeTests):
+    """The `django_q2.*` attribute pack, on the span the signal pair opens and closes."""
+
+    def _send_with_active_producer(self, task: dict) -> None:
+        with self._tracer.start_as_current_span("fake-producer", kind=trace.SpanKind.PRODUCER):
+            pre_enqueue.send(sender="django_q", task=task)
+            send_post_enqueue(task)
