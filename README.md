@@ -67,7 +67,7 @@ A scan-map of what the instrumentor emits and how you turn each piece on. Legend
 | Error status + `exception` events — including cause-chains (`raise B from A` → two events) and `add_note()`&nbsp;† | ✅ | automatic | `error-handling`, `exception-passthrough` |
 | **Retry / attempt** tracking (`django_q2.attempt`)&nbsp;† | ✅ | automatic | `retry` |
 | Producer **and** consumer duration histograms, bounded cardinality | ✅ | `meter_provider=` or the global meter | `metrics`, `durations` |
-| **Quiet cluster** — no span for the queue poll, the status, the schedule search and the bookkeeping of each task | ⚙️ | automatic — see [What the cluster does for itself](#what-the-cluster-does-for-itself) | `cluster-routine` |
+| **Quiet cluster** — no span for the queue poll (ORM broker), the status, the schedule search and the bookkeeping of each task | ⚙️ | automatic — see [What the cluster does for itself](#what-the-cluster-does-for-itself) | `cluster-routine` |
 | Messaging semconv + `broker.type` + `timeout` + worker / `client.id` attributes | ✅ | automatic | `attributes`, `iter` |
 | Bring-your-own providers (`tracer_provider=` / `meter_provider=`) | ✅ | pass them to `instrument()` | `—` |
 | Zero-code activation via the `opentelemetry-instrument` CLI | ❌ | not supported: call `instrument()` yourself — see [Setup options](#setup-options) | `—` |
@@ -190,7 +190,7 @@ The one difference is trace shape. The scheduler runs in the cluster process, wh
 
 ## What the cluster does for itself
 
-With a database or a Redis instrumentation active, everything a cluster does on its own would become a trace: the queue poll, the status, the search for due schedules, and the queries that save and acknowledge each task. The instrumentor keeps those out. An idle cluster emits no span, and a busy one emits the PRODUCER and CONSUMER spans, what runs beneath them, and what your code does.
+With a database or a Redis instrumentation active, everything a cluster does on its own would become a trace: the queue poll, the status, the search for due schedules, and the queries that save and acknowledge each task. The instrumentor keeps those out. With the ORM broker on a database such as PostgreSQL, an idle cluster emits no span, and a busy one emits the PRODUCER and CONSUMER spans, what runs beneath them, and what your code does. Other brokers and SQLite are not as quiet: see the end of this section before you drop a filter of your own.
 
 In the processes of a cluster, and only while no span is current, the other OpenTelemetry instrumentations are suppressed during:
 
@@ -198,16 +198,23 @@ In the processes of a cluster, and only while no span is current, the other Open
 - the opening of a database connection, and the `SELECT 1` of `CONN_HEALTH_CHECKS`;
 - the saving of the cluster's status, wherever it is kept (the cache, or Redis with that broker).
 
-The broker's `INSERT` stays, under the PRODUCER span, and so do the queries of a task, under the CONSUMER span, whichever table they are on. The queries a hook or a receiver makes on any other table stay too. In every other process (web, management commands) nothing is hidden.
+The broker's `INSERT` stays, under the PRODUCER span, and so do the queries that run under a task's CONSUMER span, whichever table they are on. The queries a hook or a receiver makes on any other table stay too. In every other process (web, management commands) nothing is hidden.
 
-What this hides from you, inside the cluster and outside any span:
+To do this, the instrumentor wraps three methods of Django's database layer in every instrumented process. Outside a cluster they check the name of the process and nothing else, and `routine.py` can appear in the traceback of a database error. `uninstrument()` puts them back, unless something else has patched the same method since.
 
-- **A query of your own on one of those three tables**, for example `Task.objects.filter(...)` in a hook or in a `post_save` receiver of `Task`. On a `django_q` without `post_enqueue` that includes the broker's `INSERT`, when the hook enqueues through a reference to `async_task` bound before `instrument()`.
-- **What your `connection_created` receivers run** when the cluster opens a connection.
+What this hides from you, inside the cluster and while no span is current:
 
-To keep one of these in your traces, open a span around it.
+- **A query of your own that names one of those three tables**: `Task.objects.filter(...)` in a hook or in a `post_save` receiver of `Task`, but also a `JOIN` from a model of yours, or the name in a comment. It applies to a thread that a task starts too, since the CONSUMER span is usually not current there. On a `django_q` without `post_enqueue` it includes the broker's `INSERT`, when a hook enqueues through a reference to `async_task` bound before `instrument()`. To keep such a query in your traces, make a span current around it.
+- **What your code runs while the cluster opens a connection**: `connection_created` receivers, or a custom database backend that fetches its password. If contexts propagate to threads (`ThreadingInstrumentor`, or Python's `thread_inherit_context`), a thread started there loses the spans of every instrumentation for as long as it lives.
+- **What your `execute_wrapper` functions run** around one of the cluster's own queries.
 
-What still shows up: the saving of a `cached` task's result, if the cache is instrumented, the `BEGIN` of each transaction on SQLite, the `statement_timeout` commands that `django-q2-full-of-juice` ≥ 0.5.0 sends on PostgreSQL when someone else holds a schedule's lock, and the polling of the brokers other than the ORM one.
+What still shows up:
+
+- the polling of the brokers other than the ORM one, such as the `BLPOP` of the Redis broker;
+- on SQLite, the `BEGIN` of each transaction and, with `DEBUG=True`, the `SELECT QUOTE(...)` that Django sends to log each query;
+- the saving of a `cached` task's result, if the cache is instrumented;
+- the `SELECT 1` that Django sends after a query fails;
+- the `statement_timeout` commands that `django-q2-full-of-juice` ≥ 0.5.0 sends on PostgreSQL when someone else holds a schedule's lock.
 
 ## Caveats
 
