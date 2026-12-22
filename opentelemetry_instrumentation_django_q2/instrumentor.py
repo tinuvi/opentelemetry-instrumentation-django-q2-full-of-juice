@@ -42,6 +42,10 @@ from opentelemetry_instrumentation_django_q2.package import (
     _instruments,
     _instruments_any,
 )
+from opentelemetry_instrumentation_django_q2.routine import (
+    restore_cluster_routine,
+    silence_cluster_routine,
+)
 from opentelemetry_instrumentation_django_q2.utils import (
     OTEL_CARRIER_KEY,
     attach_task_context,
@@ -358,6 +362,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
             pre_chain_progress.connect(self._on_pre_chain_progress, weak=False)
             post_chain_progress.connect(self._on_post_chain_progress, weak=False)
             self._chain_signals_connected = True
+
+        silence_cluster_routine()
         _logger.debug("DjangoQ2Instrumentor instrumented")
 
     def _uninstrument(self, **kwargs) -> None:
@@ -369,6 +375,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
             pre_execute,
         )
 
+        restore_cluster_routine()
         unwrap(django_q.tasks, "async_task")
         pre_enqueue.disconnect(self._on_pre_enqueue)
         if self._enqueue_signals_connected:

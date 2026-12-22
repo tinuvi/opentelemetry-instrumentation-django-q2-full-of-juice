@@ -75,14 +75,21 @@ export function spansByKind(trace: JaegerTrace, kind: 'producer' | 'consumer' | 
   return trace.spans.filter(s => tag(s, 'span.kind') === kind);
 }
 
+/** A span of the database instrumentation the sample's worker runs with. */
+export function isDatabaseSpan(span: JaegerSpan): boolean {
+  return tag(span, 'db.system') !== undefined;
+}
+
 export function serviceOf(trace: JaegerTrace, span: JaegerSpan): string {
   return trace.processes[span.processID]?.serviceName ?? '<unknown>';
 }
 
 /**
  * Poll Jaeger's /api/traces/<id> until the trace has at least `expectedSpans`
- * spans. Jaeger query is eventually-consistent against its in-memory store and
- * the sample's worker writes asynchronously, so we have to wait.
+ * spans, not counting the database ones: a task that enqueues another adds the
+ * broker's `INSERT`, which would pass for a span that is still on its way.
+ * Jaeger query is eventually-consistent against its in-memory store and the
+ * sample's worker writes asynchronously, so we have to wait.
  */
 export async function fetchTraceWhenReady(
   traceId: string,
@@ -103,7 +110,7 @@ export async function fetchTraceWhenReady(
         const trace = body.data?.[0];
         if (trace) {
           last = trace;
-          if (trace.spans.length >= expectedSpans) return trace;
+          if (countWithoutDatabase(trace) >= expectedSpans) return trace;
         }
       } else {
         lastError = `Jaeger HTTP ${res.status()}`;
@@ -193,7 +200,7 @@ export async function findTraceByTag(
         const trace = body.data?.[0];
         if (trace) {
           last = trace;
-          if (trace.spans.length >= expectedSpans) return trace;
+          if (countWithoutDatabase(trace) >= expectedSpans) return trace;
         }
       }
       await sleep(pollIntervalMs);
@@ -202,6 +209,35 @@ export async function findTraceByTag(
     throw new Error(
       `No trace for service=${serviceName} ${key}=${value} reached ${expectedSpans} spans within ${timeoutMs}ms (got ${got}).`,
     );
+  } finally {
+    await api.dispose();
+  }
+}
+
+/**
+ * The statements that `serviceName` ran outside any span since `startTime` (in
+ * microseconds, as in a span): root spans of its database instrumentation, one
+ * trace each.
+ */
+export async function rootStatements(serviceName: string, startTime: number): Promise<string[]> {
+  const api = await playwrightRequest.newContext({ baseURL: JAEGER_URL });
+  try {
+    const statements: string[] = [];
+    for (const operation of ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'PRAGMA']) {
+      const res = await api.get('/api/traces', {
+        params: { service: serviceName, operation, start: String(startTime), limit: '1000' },
+      });
+      expect(res.ok(), `Jaeger HTTP ${res.status()}`).toBeTruthy();
+      const body = (await res.json()) as JaegerTraceResponse;
+      for (const trace of body.data ?? []) {
+        for (const span of trace.spans) {
+          if (span.operationName === operation && parentOf(span) === null) {
+            statements.push(String(tag(span, 'db.statement')));
+          }
+        }
+      }
+    }
+    return statements;
   } finally {
     await api.dispose();
   }
@@ -302,6 +338,10 @@ export async function enqueueEarlyImport(
   const res = await request.post('/api/enqueue-early-import/', { data: body });
   expect(res.ok(), `enqueue-early-import failed: ${res.status()} ${await res.text()}`).toBeTruthy();
   return (await res.json()) as { task_id: string; task: string; trace_id: string };
+}
+
+function countWithoutDatabase(trace: JaegerTrace): number {
+  return trace.spans.filter(span => !isDatabaseSpan(span)).length;
 }
 
 function sleep(ms: number): Promise<void> {

@@ -40,7 +40,9 @@ sample can install the library from source. See `docker-compose.yml`.
   in between; the sample's web and worker push directly into Jaeger via OTLP gRPC.
 - **web** — Django `runserver` on `:8000`, exposing `POST /api/enqueue/` and `GET
   /health/`.
-- **worker** — `python manage.py qcluster` with 2 worker processes.
+- **worker** — `python manage.py qcluster` with 2 worker processes, and a SQLite
+  instrumentation (`SAMPLE_INSTRUMENT_DATABASE`) that shows which queries of the
+  cluster get a span.
 - Shared sqlite at `/data/db.sqlite3` (WAL) for the django-q2 ORM broker.
 
 ## Run

@@ -32,7 +32,7 @@ RUN poetry install --no-root --only main && \
     pip install "${JUICE_PROVIDER}" && \
     pip install --no-deps -e .
 
-RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30"
+RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30" opentelemetry-instrumentation-sqlite3
 
 WORKDIR /app
 COPY sample-project ./

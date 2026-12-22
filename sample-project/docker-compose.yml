@@ -84,6 +84,12 @@ services:
     environment:
       <<: *otel-env
       OTEL_SERVICE_NAME: sample-worker
+      # The cluster runs with a database instrumentation, so the E2E can tell the
+      # queries that keep their span from the routine that must have none.
+      # Without DEBUG: Django's SQLite backend adds statements of its own to log
+      # each query.
+      SAMPLE_INSTRUMENT_DATABASE: "1"
+      DJANGO_DEBUG: "0"
     command: ["./scripts/start-worker.sh"]
 
   # --- Juice fork stack ---------------------------------------------------
@@ -150,6 +156,8 @@ services:
     environment:
       <<: *juice-otel-env
       OTEL_SERVICE_NAME: juice-worker
+      SAMPLE_INSTRUMENT_DATABASE: "1"
+      DJANGO_DEBUG: "0"
     command: ["./scripts/start-worker.sh"]
 
 volumes:
