@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-22
+
+### Changed
+- **The cluster's own routine no longer produces spans.** With a database or a Redis instrumentation active, the queue poll, the cluster's status, the search for due schedules and the bookkeeping of each task and schedule were root CLIENT spans, hundreds per minute on an idle cluster. They are now suppressed: with the ORM broker on a database such as PostgreSQL, an idle cluster emits nothing. The PRODUCER and CONSUMER spans, what runs beneath them (the broker's `INSERT`, the queries of a task) and the queries of hooks and receivers on other tables are unchanged. It is automatic, on upstream `django-q2` and on the fork, and there is no option to set.
+- **Some of it still shows up**, above all the polling of the other brokers (the `BLPOP` of the Redis one) and a few statements on SQLite. Before you drop a filter of your own, check the list in [What the cluster does for itself](README.md#what-the-cluster-does-for-itself), in the README.
+- **Some spans of yours are hidden along with it**, only in the processes of a cluster and only while no span is current:
+  - a query that names `django_q_ormq`, `django_q_schedule` or `django_q_task`, such as one made by a hook;
+  - what your code runs while the cluster opens a connection, such as a `connection_created` receiver;
+  - what an `execute_wrapper` function of yours runs around one of the cluster's own queries.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

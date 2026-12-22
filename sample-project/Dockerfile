@@ -24,10 +24,11 @@ RUN poetry install --no-root --only main && \
     pip install "django-q2~=1.10" && \
     pip install --no-deps -e .
 
-# --- Sample-only runtime deps (OTLP gRPC exporter to Jaeger) ---
+# --- Sample-only runtime deps (OTLP gRPC exporter to Jaeger, and the worker's
+# database instrumentation) ---
 # Kept out of the library's pyproject — it's the sample that needs to ship spans,
-# not the library itself.
-RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30"
+# not the library itself. One command, so that pip picks releases that go together.
+RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30" opentelemetry-instrumentation-sqlite3
 
 # --- Add the sample project on top ---
 WORKDIR /app

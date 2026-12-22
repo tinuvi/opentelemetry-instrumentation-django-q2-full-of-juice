@@ -18,6 +18,7 @@ class TasksAppConfig(AppConfig):
         from opentelemetry import metrics, trace
         from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+        from opentelemetry.instrumentation.sqlite3 import SQLite3Instrumentor
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
         from opentelemetry.sdk.resources import Resource
@@ -47,5 +48,7 @@ class TasksAppConfig(AppConfig):
         meter_provider = MeterProvider(resource=resource, metric_readers=[meter_reader])
         metrics.set_meter_provider(meter_provider)
 
+        if settings.INSTRUMENT_DATABASE:
+            SQLite3Instrumentor().instrument()
         DjangoQ2Instrumentor().instrument()
         _logger.info("OpenTelemetry initialized for service %s", settings.OTEL_SERVICE_NAME)

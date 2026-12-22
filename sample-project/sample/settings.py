@@ -66,6 +66,7 @@ Q_CLUSTER = {
 }
 
 OTEL_SERVICE_NAME = os.environ.get("OTEL_SERVICE_NAME", "sample-project")
+INSTRUMENT_DATABASE = os.environ.get("SAMPLE_INSTRUMENT_DATABASE", "0") == "1"
 # OTLP endpoint env vars (OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, etc.)
 # are read directly by the OTLP exporter — they live in docker-compose.yml, not here.
 

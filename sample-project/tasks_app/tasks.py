@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 
+from django_q.models import Task
 from django_q.tasks import async_task
 from opentelemetry import baggage, trace
 
@@ -77,6 +78,16 @@ def retry_boom() -> None:
     stops the retry loop after a known number of attempts).
     """
     raise RuntimeError("retry-boom")
+
+
+def count_results() -> int:
+    """
+    Query a table of django-q2 from a task.
+
+    The instrumentor hides the cluster's own queries on that table. This one runs
+    under the CONSUMER span, so it has to stay in the trace.
+    """
+    return Task.objects.count()
 
 
 def cascade_two(payload: str) -> str:
@@ -168,6 +179,7 @@ TASK_REGISTRY = {
     "early_import_witness": "tasks_app.tasks.early_import_witness",
     "chained_failure": "tasks_app.tasks.chained_failure",
     "retry_boom": "tasks_app.tasks.retry_boom",
+    "count_results": "tasks_app.tasks.count_results",
     "cascade_two": "tasks_app.tasks.cascade_two",
     "cascade_three": "tasks_app.tasks.cascade_three",
     "fan_out": "tasks_app.tasks.fan_out",

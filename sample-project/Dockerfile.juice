@@ -7,7 +7,7 @@ FROM python:3.14-slim
 
 # The fork release to install: any pip requirement. 0.4.0 is the first one with
 # `post_enqueue`, the signal the instrumentor times the publish with.
-ARG JUICE_PROVIDER="django-q2-full-of-juice==0.4.0"
+ARG JUICE_PROVIDER="django-q2-full-of-juice==0.5.0"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -32,7 +32,7 @@ RUN poetry install --no-root --only main && \
     pip install "${JUICE_PROVIDER}" && \
     pip install --no-deps -e .
 
-RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30"
+RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30" opentelemetry-instrumentation-sqlite3
 
 WORKDIR /app
 COPY sample-project ./
