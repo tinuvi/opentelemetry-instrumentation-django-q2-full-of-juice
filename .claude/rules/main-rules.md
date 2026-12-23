@@ -2,6 +2,12 @@
 
 Imperative guidance for working on the project. Follow these end-to-end on every change.
 
+## Principles
+
+- Support only [`django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice).
+- Run the unit tests and the E2E on PostgreSQL only.
+- Hide a span only when it certainly comes from the cluster itself. If it may come from the user's code, keep it.
+
 ## Code style
 
 - Write a test for every implementation change. No exception for "trivial" fixes.
