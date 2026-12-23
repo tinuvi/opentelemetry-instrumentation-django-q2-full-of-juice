@@ -20,7 +20,7 @@ from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.signals import connection_created
 from django.db.backends.utils import CursorWrapper
 from django.db.models.signals import post_save
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TransactionTestCase
 from django.utils import timezone
 from django_q.brokers import get_broker
 from django_q.conf import Conf
@@ -81,8 +81,12 @@ class _RoutineTestCase(TestBase):
         return self.tracer_provider.get_tracer("user").start_as_current_span("user")
 
 
-class ClusterRoundTests(_RoutineTestCase, TestCase):
-    """Runs the functions of the cluster's processes, one after the other, on the real broker and models."""
+class ClusterRoundTests(_RoutineTestCase, TransactionTestCase):
+    """
+    Runs the functions of the cluster's processes, one after the other, on the real broker and models.
+
+    Not within a transaction, which would be lost: those functions close the old connections.
+    """
 
     def setUp(self):
         super().setUp()
@@ -118,8 +122,7 @@ class ClusterRoundTests(_RoutineTestCase, TestCase):
         monitor(results, self.broker)
 
     def visible(self) -> list[str]:
-        # Without the transaction control SQLite takes as statements.
-        return [sql for sql, enabled in self.queries if enabled and "SAVEPOINT" not in sql]
+        return [sql for sql, enabled in self.queries if enabled]
 
     def assertHidden(self, *beginnings: str) -> None:
         """Check that some query began like each of these, and that none of those is visible."""
@@ -320,7 +323,7 @@ class ConnectionTests(_RoutineTestCase, SimpleTestCase):
         return True
 
     def open(self) -> None:
-        """Open another connection to an in-memory database, and see it from `connection_created`."""
+        """Open another connection to the database, and see it from `connection_created`."""
         connection_created.connect(self.record)
         try:
             opened = connection.copy()

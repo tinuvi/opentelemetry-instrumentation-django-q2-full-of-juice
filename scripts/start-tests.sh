@@ -9,7 +9,7 @@ REPORTS_FOLDER_PATH=tests-reports
 
 # Run the following: docker compose run remote-interpreter bash
 # Then you can explore the options by issuing: coverage run manage.py test --help
-coverage run manage.py test --durations 10 --timing --parallel --testrunner=xmlrunner.extra.djangotestrunner.XMLTestRunner
+coverage run manage.py test --noinput --durations 10 --timing --parallel --testrunner=xmlrunner.extra.djangotestrunner.XMLTestRunner
 # `combine` is required because coverage creates a database file for each group of tests
 coverage combine
 coverage report -m

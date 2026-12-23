@@ -223,7 +223,7 @@ export async function rootStatements(serviceName: string, startTime: number): Pr
   const api = await playwrightRequest.newContext({ baseURL: JAEGER_URL });
   try {
     const statements: string[] = [];
-    for (const operation of ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'PRAGMA']) {
+    for (const operation of ['SELECT', 'INSERT', 'UPDATE', 'DELETE']) {
       const res = await api.get('/api/traces', {
         params: { service: serviceName, operation, start: String(startTime), limit: '1000' },
       });

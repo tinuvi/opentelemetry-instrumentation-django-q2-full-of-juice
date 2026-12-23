@@ -1,4 +1,5 @@
 import os.path
+import socket
 import uuid
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -6,8 +7,13 @@ DEBUG = True
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": ":memory:",
+        "ENGINE": "django.db.backends.postgresql",
+        "HOST": "postgres",
+        "NAME": "django_q",
+        "USER": "django_q",
+        "PASSWORD": "django_q",
+        # one for each container, so that runs can overlap
+        "TEST": {"NAME": f"test_django_q_{socket.gethostname()}"},
     },
 }
 

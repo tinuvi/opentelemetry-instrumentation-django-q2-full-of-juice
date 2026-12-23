@@ -4,11 +4,6 @@ from __future__ import annotations
 
 import os
 import uuid
-from pathlib import Path
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.environ.get("SAMPLE_DATA_DIR", BASE_DIR / "data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", uuid.uuid4().hex)
@@ -36,13 +31,11 @@ TEMPLATES = [
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": str(DATA_DIR / "db.sqlite3"),
-        "OPTIONS": {
-            # WAL lets the web and worker processes read/write the same file safely.
-            "init_command": "PRAGMA journal_mode=WAL;",
-            "timeout": 20,
-        },
+        "ENGINE": "django.db.backends.postgresql",
+        "HOST": os.environ.get("POSTGRES_HOST", "postgres"),
+        "NAME": "django_q",
+        "USER": "django_q",
+        "PASSWORD": "django_q",
     },
 }
 

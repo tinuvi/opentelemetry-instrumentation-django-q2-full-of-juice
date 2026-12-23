@@ -1,4 +1,19 @@
 services:
+  postgres: &postgres
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: django_q
+      POSTGRES_PASSWORD: django_q
+    # the data goes away when the container stops, so there is no point in waiting for the disk
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off"]
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U django_q"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
   jaeger:
     # all-in-one >= 1.35 ships an OTLP receiver (gRPC :4317, HTTP :4318) and the
     # Query API + UI on :16686. No collector needed for traces.
@@ -37,14 +52,11 @@ services:
     image: django-q2-otel-sample:latest
     ports:
       - "8000:8000"
-    volumes:
-      - sample-data:/data
     environment: &otel-env
       DJANGO_SETTINGS_MODULE: sample.settings
       # Must be identical across web + worker: django-q2 signs the pickled task
       # payload with this key, and the worker verifies it before executing.
       DJANGO_SECRET_KEY: "sample-project-shared-secret-do-not-use-in-prod"
-      SAMPLE_DATA_DIR: /data
       Q_CLUSTER_NAME: sample-cluster
       Q_CLUSTER_WORKERS: "2"
       # Traces go straight to Jaeger; metrics route through the collector and
@@ -58,6 +70,8 @@ services:
       OTEL_SERVICE_NAME: sample-web
     command: ["./scripts/start-web.sh"]
     depends_on:
+      postgres:
+        condition: service_healthy
       jaeger:
         condition: service_healthy
       otel-collector:
@@ -79,17 +93,12 @@ services:
         condition: service_healthy
       otel-collector:
         condition: service_started
-    volumes:
-      - sample-data:/data
     environment:
       <<: *otel-env
       OTEL_SERVICE_NAME: sample-worker
       # The cluster runs with a database instrumentation, so the E2E can tell the
       # queries that keep their span from the routine that must have none.
-      # Without DEBUG: Django's SQLite backend adds statements of its own to log
-      # each query.
       SAMPLE_INSTRUMENT_DATABASE: "1"
-      DJANGO_DEBUG: "0"
     command: ["./scripts/start-worker.sh"]
 
   # --- Juice fork stack ---------------------------------------------------
@@ -100,6 +109,10 @@ services:
   # `docker compose --profile juice up`. Shares the existing `jaeger` and
   # `otel-collector` containers — both stacks coexist in one Jaeger, separated
   # by `service.name` (`juice-web` / `juice-worker` vs `sample-*`).
+  juice-postgres:
+    <<: *postgres
+    profiles: ["juice"]
+
   juice-web:
     profiles: ["juice"]
     build:
@@ -108,12 +121,10 @@ services:
     image: django-q2-otel-sample-juice:latest
     ports:
       - "8001:8000"
-    volumes:
-      - juice-sample-data:/data
     environment: &juice-otel-env
       DJANGO_SETTINGS_MODULE: sample.settings
       DJANGO_SECRET_KEY: "juice-sample-project-shared-secret-do-not-use-in-prod"
-      SAMPLE_DATA_DIR: /data
+      POSTGRES_HOST: juice-postgres
       Q_CLUSTER_NAME: juice-cluster
       Q_CLUSTER_WORKERS: "2"
       # Lower retry + a hard attempt cap so the juice E2E can prove
@@ -129,6 +140,8 @@ services:
       OTEL_SERVICE_NAME: juice-web
     command: ["./scripts/start-web.sh"]
     depends_on:
+      juice-postgres:
+        condition: service_healthy
       jaeger:
         condition: service_healthy
       otel-collector:
@@ -151,15 +164,8 @@ services:
         condition: service_healthy
       otel-collector:
         condition: service_started
-    volumes:
-      - juice-sample-data:/data
     environment:
       <<: *juice-otel-env
       OTEL_SERVICE_NAME: juice-worker
       SAMPLE_INSTRUMENT_DATABASE: "1"
-      DJANGO_DEBUG: "0"
     command: ["./scripts/start-worker.sh"]
-
-volumes:
-  sample-data:
-  juice-sample-data:

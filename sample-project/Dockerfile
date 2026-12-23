@@ -28,7 +28,7 @@ RUN poetry install --no-root --only main && \
 # database instrumentation) ---
 # Kept out of the library's pyproject — it's the sample that needs to ship spans,
 # not the library itself. One command, so that pip picks releases that go together.
-RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30" opentelemetry-instrumentation-sqlite3
+RUN pip install "opentelemetry-exporter-otlp-proto-grpc~=1.30" opentelemetry-instrumentation-psycopg "psycopg[binary]>=3.2,<4"
 
 # --- Add the sample project on top ---
 WORKDIR /app
