@@ -1,6 +1,7 @@
 import json
 import shlex
 import subprocess
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -41,41 +42,28 @@ def execute_command(command: list[str] | str, path=None) -> str:
         return result
 
 
-def increase_version_to_test_pypi(path=None):
-    result = execute_command(["poetry", "version", "prerelease"], path=path)
-    print(result.strip())
-    new_version = execute_command(["poetry", "version", "-s"], path=path).strip()
-    return new_version
-
-
-def version_exists_on_test_pypi(package_name, version):
+def next_version_on_test_pypi(package_name):
+    """The alpha after the highest one published, so that the cost doesn't grow with each publication."""
+    prefix = "0.0.1a"
     url = f"https://test.pypi.org/pypi/{package_name}/json"
     try:
         with urllib.request.urlopen(url) as response:
-            data = json.loads(response.read().decode())
-            return version in data.get("releases", {})
-    except urllib.error.HTTPError:
-        return False
+            releases = json.loads(response.read().decode()).get("releases", {})
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        releases = {}
+    published = [int(version.removeprefix(prefix)) for version in releases if version.startswith(prefix)]
+    return f"{prefix}{max(published, default=-1) + 1}"
 
 
-def publish_test_pypi(number_of_tries=20, path=None):
+def publish_test_pypi(path=None):
     first_command = "yes"
     second_command = "poetry publish --build --repository testpypi"
     command_to_publish = "|".join([first_command, second_command])
 
-    version_output = execute_command(["poetry", "version"], path=path).strip()
-    package_name, current_version = version_output.rsplit(" ", 1)
-
-    for _ in range(number_of_tries):
-        if version_exists_on_test_pypi(package_name, current_version):
-            print(f"Version {current_version} already exists on TestPyPI, bumping...")
-            current_version = increase_version_to_test_pypi(path=path)
-            continue
-
-        print(f"Publishing version: {current_version}")
-        result = execute_command(command_to_publish, path=path)
-        print(f"Received result from pypi: {result}")
-        return
-
-    print("Could not upload the package after all retries")
-    exit(1)
+    package_name = execute_command(["poetry", "version"], path=path).strip().rsplit(" ", 1)[0]
+    version = next_version_on_test_pypi(package_name)
+    print(execute_command(["poetry", "version", version], path=path).strip())
+    result = execute_command(command_to_publish, path=path)
+    print(f"Received result from pypi: {result}")
