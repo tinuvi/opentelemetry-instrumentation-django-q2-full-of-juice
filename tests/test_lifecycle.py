@@ -21,7 +21,7 @@ from opentelemetry_instrumentation_django_q2.utils import (
 )
 
 
-class PostSpawnTests(TestBase):
+class PostSpawnTests(TestBase, TestCase):
     def setUp(self):
         super().setUp()
         self.instrumentor = DjangoQ2Instrumentor()

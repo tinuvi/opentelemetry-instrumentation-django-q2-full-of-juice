@@ -43,8 +43,8 @@ sample can install the library from source. See `docker-compose.yml`.
 - **worker** — `python manage.py qcluster` with 2 worker processes, and a psycopg
   instrumentation (`SAMPLE_INSTRUMENT_DATABASE`) that shows which queries of the
   cluster get a span.
-- **postgres** — the database of the django-q2 ORM broker. Its data goes away with the
-  container.
+- **postgres** — the database of the django-q2 ORM broker. Its data goes away when the
+  container stops. If you restart it alone, restart `web` too, which creates the tables.
 
 ## Run
 

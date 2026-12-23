@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_USER: django_q
       POSTGRES_PASSWORD: django_q
-    # the data goes away with the container, so there is no point in waiting for the disk
+    # the data goes away when the container stops, so there is no point in waiting for the disk
     command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off"]
     tmpfs:
       - /var/lib/postgresql

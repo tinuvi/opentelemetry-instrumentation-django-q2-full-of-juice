@@ -1,4 +1,5 @@
 import os.path
+import socket
 import uuid
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -10,9 +11,9 @@ DATABASES = {
         "HOST": "postgres",
         "NAME": "django_q",
         "USER": "django_q",
-        "PASSWORD": "django_q",  # noqa: S105
-        # the suites of the two providers can run at the same time
-        "TEST": {"NAME": os.environ.get("TEST_DATABASE_NAME")},
+        "PASSWORD": "django_q",
+        # one for each container, so that runs can overlap
+        "TEST": {"NAME": f"test_django_q_{socket.gethostname()}"},
     },
 }
 

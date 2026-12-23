@@ -77,7 +77,8 @@ playwright/
 ├── helpers/
 │   ├── data.ts        # unique(prefix) — per-test correlation id used as trigger_span
 │   ├── jaeger.ts      # Jaeger query API client + tree helpers + enqueue/enqueueChain/enqueueIter
-│   └── prometheus.ts  # OTel collector scrape helpers (parser + polling fetch)
+│   ├── prometheus.ts  # OTel collector scrape helpers (parser + polling fetch)
+│   └── routine.ts     # expectQuietCluster — which queries of a worker have a span
 ├── tests/                              # `chromium` project — runs against the upstream `django-q2` stack
 │   ├── producer-consumer.spec.ts   # single task: HTTP → PRODUCER → CONSUMER, group, worker identifier
 │   ├── cascading.spec.ts           # linear cascade, fan-out, mid-cascade failure isolation, non-HTTP root
@@ -89,8 +90,10 @@ playwright/
 │   ├── iter.spec.ts                # async_iter → django_q2.iter_count on the umbrella task
 │   ├── baggage.spec.ts             # OTel baggage at HTTP edge survives the carrier round-trip
 │   ├── early-import.spec.ts        # async_task imported before instrument() → upstream fallback: PRODUCER ends before the broker call
+│   ├── cluster-routine.spec.ts     # the cluster's own queries have no span; those of a task do
 │   └── metrics.spec.ts             # django_q2.task.duration + django_q2.publish.duration histograms
 ├── tests-juice/                        # `juice` project — runs against the `django-q2-full-of-juice` stack
+│   ├── cluster-routine.spec.ts     # the same check of the cluster's own queries, on the juice worker
 │   ├── chain-continuity.spec.ts    # async_chain cross-link continuity on one trace (juice-fork-only feature)
 │   ├── early-import.spec.ts        # async_task imported before instrument() → PRODUCER brackets the broker call + publish histogram (pre_enqueue / post_enqueue pair)
 │   ├── exception-passthrough.spec.ts # exc_info on post_execute_in_worker → one exception event per cause link
