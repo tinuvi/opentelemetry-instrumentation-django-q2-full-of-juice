@@ -31,8 +31,7 @@ from wrapt import wrap_function_wrapper
 # The whole uuid, since `Process-1` is what multiprocessing calls anyone's child.
 # If django-q2 ever renames them the routine shows up again, nothing else is hidden.
 _CLUSTER_PROCESS_NAME = re.compile(r"Process-[0-9a-f]{32}")
-# Upper case too: Oracle folds the names.
-_DJANGO_Q_TABLE = re.compile(r"\bdjango_q_(?:ormq|schedule|task)\b", re.IGNORECASE)
+_DJANGO_Q_TABLE = re.compile(r"\bdjango_q_(?:ormq|schedule|task)\b")
 
 
 def _is_routine() -> bool:
@@ -63,7 +62,7 @@ def _silence_django_q_query(wrapped: Any, instance: Any, args: Any, kwargs: Any)
 
 
 _WRAPPERS = (
-    # The status of the cluster, which goes to the cache or to the broker.
+    # The status of the cluster, which goes to the cache.
     ("django_q.status", "Stat", "save", _silence),
     # The queries on the queue, the schedules and the results. The method and not
     # `connection.execute_wrappers`: that list is a stack, and a wrapper added while

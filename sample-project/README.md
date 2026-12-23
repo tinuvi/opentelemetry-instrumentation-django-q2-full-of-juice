@@ -1,36 +1,24 @@
 # sample-project
 
-A minimal Django application that uses `django-q2` and the
+A minimal Django application that uses
+[`django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice) and the
 `opentelemetry-instrumentation-django-q2-full-of-juice` library. It exists to be
 driven by the Playwright E2E suite under `../playwright/` — never published, never
 shipped.
-
-Two variants share this project:
-
-- The **default** stack (`web` + `worker`) builds from `Dockerfile` and runs
-  the library against upstream `django-q2`. This is what `docker compose up`
-  brings up by itself.
-- The **juice** stack (`juice-web` + `juice-worker`, behind the `juice` Docker
-  Compose profile) builds from `Dockerfile.juice` and swaps upstream
-  `django-q2` for the `django-q2-full-of-juice` PyPI fork — which adds the
-  signals the instrumentor relies on for publish timing (`post_enqueue`) and
-  for cross-link `async_chain` continuity (`pre_chain_progress` /
-  `post_chain_progress`). Activate it with `docker compose --profile juice up`.
 
 ## Layout
 
 ```
 sample-project/
-├── Dockerfile          # Upstream image — library + `django-q2` from PyPI
-├── Dockerfile.juice    # Juice-fork image — same library, `django-q2-full-of-juice` from PyPI
-├── docker-compose.yml  # postgres + jaeger + collector + web + worker (default); + juice-postgres + juice-web + juice-worker behind the `juice` profile
+├── Dockerfile          # The library from source + `django-q2-full-of-juice` from PyPI
+├── docker-compose.yml  # postgres + jaeger + collector + web + worker
 ├── manage.py
 ├── sample/             # Django project (settings, urls, wsgi, asgi)
 ├── tasks_app/          # Django app: tasks, views, OTel bootstrap
 └── scripts/            # start-web.sh, start-worker.sh
 ```
 
-The build context for both Dockerfiles is the **repo root** (one level up) so the
+The build context of the Dockerfile is the **repo root** (one level up) so the
 sample can install the library from source. See `docker-compose.yml`.
 
 ## Stack
@@ -51,16 +39,8 @@ sample can install the library from source. See `docker-compose.yml`.
 From the `sample-project/` directory:
 
 ```bash
-# Default — upstream `django-q2` stack only
 docker compose up --build
-
-# Default + juice-fork stack (sharing the same Jaeger + collector)
-docker compose --profile juice up --build
 ```
-
-The juice stack listens on `:8001` (vs `:8000` for upstream), writes to Jaeger
-under service names `juice-web` / `juice-worker`, and keeps its own
-PostgreSQL (`juice-postgres`) so the two ORM brokers don't collide.
 
 Then in another terminal:
 
@@ -97,7 +77,7 @@ unique value per scenario so it can query Jaeger for exactly that trace.
 
 Registered task names: `noop`, `add`, `boom`, `cascade_two`, `cascade_three`. They mirror
 `tests/fixtures.py` so the same scenarios exercised in the unit suite are reproducible
-end-to-end against a real `django-q2` cluster.
+end-to-end against a real cluster.
 
 ## How spans get to Jaeger
 
@@ -108,8 +88,7 @@ endpoint from `OTEL_EXPORTER_OTLP_ENDPOINT` (set in `docker-compose.yml`).
 
 `SimpleSpanProcessor` is used deliberately — it flushes synchronously, so it has no
 background thread to die during django-q2's `fork()`. Production code should use
-`BatchSpanProcessor` and re-initialize the SDK inside the `post_spawn` signal handler
-(see `HANDOFF.md §7`).
+`BatchSpanProcessor` and re-initialize the SDK inside the `post_spawn` signal handler.
 
 ## Caveats
 

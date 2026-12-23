@@ -39,8 +39,8 @@ Imperative guidance for working on the project. Follow these end-to-end on every
     ```bash
     docker compose run --remove-orphans --rm integration-tests
     ```
-- Before considering a task fully completed, analyze the **Playwright E2E** where specs live under `./playwright/tests/` (upstream `django-q2`) and `./playwright/tests-juice/` (juice fork). Consider adding crucial features. Don't replicate what's been tested in Python, but only vital aspects of the library.
-- **Run both Playwright projects** — the upstream `chromium` project AND the `juice` project — before declaring a change complete. A change that only passes the upstream suite hides juice-fork regressions and vice versa. See `./playwright/README.md` for the exact commands.
+- Before considering a task fully completed, analyze the **Playwright E2E** where specs live under `./playwright/tests/`. Consider adding crucial features. Don't replicate what's been tested in Python, but only vital aspects of the library.
+- Run the whole Playwright suite before declaring a change complete. See `./playwright/README.md` for the exact commands.
 
 ## Lint & format
 
@@ -52,7 +52,7 @@ Imperative guidance for working on the project. Follow these end-to-end on every
 ## Documentation
 
 - Update `CHANGELOG.md` only when `./opentelemetry_instrumentation_django_q2/` (the library source) changes, but not including the `tests` folder. Use the active `[X.Y.Z]` heading and `Added` / `Changed` / `Fixed` / `Removed` subsections. Skip it for repo-tooling or sample-project edits.
-- Update `README.md` when public API, install steps, or supported Python/Django/`django-q2` versions change.
+- Update `README.md` when public API, install steps, or supported Python/Django/`django-q2-full-of-juice` versions change.
 - Do **not** create new top-level docs (`*.md`) unless explicitly asked.
 
 ## Commits

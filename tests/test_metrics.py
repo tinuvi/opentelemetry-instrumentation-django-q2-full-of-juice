@@ -9,7 +9,6 @@ from opentelemetry.test.test_base import TestBase
 
 from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
 from opentelemetry_instrumentation_django_q2.utils import OTEL_CARRIER_KEY
-from tests.provider import ProviderWithoutPostEnqueue, ProviderWithPostEnqueue
 
 SCOPE = "opentelemetry_instrumentation_django_q2.instrumentor"
 HISTOGRAM_NAME = "django_q2.task.duration"
@@ -125,13 +124,13 @@ class TaskDurationHistogramTests(TestBase, TestCase):
         self.assertEqual(after, before)
 
 
-class PublishDurationHistogramTests(ProviderWithoutPostEnqueue, TestBase, TestCase):
+class PublishDurationHistogramTests(TestBase, TestCase):
     """
     Producer-side histogram.
 
     Mirrors the consumer-side `django_q2.task.duration`: same unit / status
-    cardinality, but timed from the async_task wrap so it reflects broker.enqueue
-    + signing roundtrip (async mode) or the inline run (sync mode).
+    cardinality, but timed from `pre_enqueue` to `post_enqueue` so it reflects
+    broker.enqueue + signing roundtrip (async mode) or the inline run (sync mode).
     """
 
     def setUp(self):
@@ -245,15 +244,6 @@ class PublishDurationHistogramTests(ProviderWithoutPostEnqueue, TestBase, TestCa
 
         after = sum(p.count for p in _data_points(self._read_publish_histogram()))
         self.assertEqual(after, before)
-
-
-class PublishDurationHistogramWithPostEnqueueTests(ProviderWithPostEnqueue, PublishDurationHistogramTests):
-    """
-    The same assertions, with the histogram recorded on `post_enqueue`.
-
-    Name, unit, labels and the success / error split must not depend on where
-    the point is recorded.
-    """
 
 
 class TaskDurationStartTimeHousekeepingTests(TestBase):

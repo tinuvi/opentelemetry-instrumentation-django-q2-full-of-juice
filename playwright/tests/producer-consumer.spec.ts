@@ -41,7 +41,7 @@ test.describe('producer/consumer single task', () => {
     expect(serviceOf(trace, consumer)).toBe('sample-worker');
 
     // Messaging semantic-convention attributes survive end-to-end. The legacy
-    // `messaging.operation` key was deprecated by upstream semconv in favour of
+    // `messaging.operation` key was deprecated by semconv in favour of
     // `messaging.operation.type`; we don't emit it and guard against a
     // regression that quietly reintroduces it on either side.
     expect(tag(producer, 'messaging.system')).toBe('django_q2');
@@ -130,9 +130,8 @@ test.describe('producer/consumer single task', () => {
     expect(tag(producer, 'messaging.client.id')).toBeUndefined();
   });
 
-  test('PRODUCER span covers broker publish — not the old near-zero duration', async ({ request }) => {
-    // Proves gap #2 fix: the wrap brackets broker.enqueue, so the PRODUCER span
-    // has a real (>0) duration. Old behaviour would have surfaced ~0 µs here.
+  test('PRODUCER span covers broker publish', async ({ request }) => {
+    // The PRODUCER span brackets broker.enqueue, so it has a real (>0) duration.
     const trigger = unique('e2e-producer-duration');
 
     const enqueue = await enqueueTask(request, {

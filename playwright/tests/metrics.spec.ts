@@ -100,7 +100,7 @@ test.describe('metrics — django_q2.task.duration', () => {
 });
 
 test.describe('metrics — django_q2.publish.duration', () => {
-  // Producer-side counterpart of `task.duration`. The async_task wrap times
+  // Producer-side counterpart of `task.duration`. It times
   // broker.enqueue + signing in async mode, so it must record on every publish.
   test('successful enqueue records one publish sample with status=success', async ({ request }) => {
     const trigger = unique('e2e-publish-metric-success');

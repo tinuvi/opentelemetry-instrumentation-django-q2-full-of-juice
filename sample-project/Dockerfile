@@ -16,12 +16,10 @@ RUN pip install --upgrade pip && \
 COPY pyproject.toml poetry.lock LICENSE README.md ./
 COPY opentelemetry_instrumentation_django_q2 ./opentelemetry_instrumentation_django_q2
 
-# The library no longer depends on any `django_q` provider at runtime (issue #3),
-# so `--only main` installs zero of them — the sample must pick one explicitly.
-# This upstream image chooses `django-q2`; the juice image (Dockerfile.juice)
-# chooses the fork instead.
+# The instrumented library isn't a runtime dependency (issue #3), so `--only main`
+# doesn't bring it. Pinned to the oldest release supported.
 RUN poetry install --no-root --only main && \
-    pip install "django-q2~=1.10" && \
+    pip install "django-q2-full-of-juice==0.5.0" && \
     pip install --no-deps -e .
 
 # --- Sample-only runtime deps (OTLP gRPC exporter to Jaeger, and the worker's

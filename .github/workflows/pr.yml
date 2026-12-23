@@ -22,11 +22,6 @@ jobs:
       - name: Run integration tests
         run: |
           docker compose up --build --exit-code-from integration-tests integration-tests
-      # Same suite against the django-q2-full-of-juice provider, which sends the
-      # fork-only signals for real (upstream runs emulate `post_enqueue`).
-      - name: Run integration tests (django-q2-full-of-juice provider)
-        run: |
-          docker compose up --build --exit-code-from integration-tests-juice integration-tests-juice
       # Secrets are not passed to runners on PRs from forks, so SONAR_TOKEN would
       # resolve to an empty string and the scan would fail. Skip the step in that case.
       # https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions#using-secrets-in-a-workflow
@@ -42,7 +37,7 @@ jobs:
       - name: Install Poetry
         run: pip install poetry==2.4.1
       # Build the wheel and assert its Requires-Dist matches the issue #3 packaging
-      # contract (no runtime django-q2, providers only via the instruments-any extra).
+      # contract (django-q2-full-of-juice only via the instruments extra, never at runtime).
       # No `if:` guard and no secrets, so it also runs on PRs from forks.
       - name: Build wheel and check metadata
         run: |

@@ -269,7 +269,7 @@ class QueryTests(_RoutineTestCase, SimpleTestCase):
         return enabled.pop()
 
     def test_tables_of_django_q(self):
-        for table in (QUEUE, SCHEDULE, TASK, TASK.upper()):
+        for table in (QUEUE, SCHEDULE, TASK):
             with self.subTest(table=table):
                 self.assertFalse(self.is_visible(f'SELECT * FROM "{table}"'))
 

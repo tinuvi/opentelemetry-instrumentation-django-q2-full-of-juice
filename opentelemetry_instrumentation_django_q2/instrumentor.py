@@ -12,10 +12,6 @@ from typing import Any
 
 from opentelemetry import context as context_api
 from opentelemetry import trace
-from opentelemetry.instrumentation.dependencies import (
-    DependencyConflict,
-    get_dependency_conflicts,
-)
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.metrics import get_meter
@@ -29,19 +25,11 @@ from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
     MESSAGING_SYSTEM,
     MessagingOperationTypeValues,
 )
-from opentelemetry.semconv.attributes.exception_attributes import (
-    EXCEPTION_MESSAGE,
-    EXCEPTION_STACKTRACE,
-    EXCEPTION_TYPE,
-)
 from opentelemetry.trace.status import Status, StatusCode
 from wrapt import wrap_function_wrapper
 
 from opentelemetry_instrumentation_django_q2 import utils
-from opentelemetry_instrumentation_django_q2.package import (
-    _instruments,
-    _instruments_any,
-)
+from opentelemetry_instrumentation_django_q2.package import _instruments
 from opentelemetry_instrumentation_django_q2.routine import (
     restore_cluster_routine,
     silence_cluster_routine,
@@ -52,7 +40,6 @@ from opentelemetry_instrumentation_django_q2.utils import (
     clear_task_context,
     describe_func,
     detach_task_context,
-    parse_worker_result,
 )
 from opentelemetry_instrumentation_django_q2.version import __version__
 
@@ -67,6 +54,8 @@ _TASK_DURATION_METRIC = "django_q2.task.duration"
 _PUBLISH_DURATION_METRIC = "django_q2.publish.duration"
 _STATE_SUCCESS = "success"
 _STATE_ERROR = "error"
+# The value of `django_q2.broker.type`: the ORM broker is the only one there is.
+_BROKER_TYPE = "orm"
 # Private task-dict key. django-q2's worker pops `task["timeout"]` before
 # firing `pre_execute` (it consumes it as the Sentinel's per-task kill budget,
 # see `django_q/worker.py`), so the consumer signal handler can't read the
@@ -74,25 +63,6 @@ _STATE_ERROR = "error"
 # pre_enqueue time — it survives the pickle/unpickle round-trip through the
 # broker and lets the consumer span report the same value the producer span did.
 _TIMEOUT_STASH_KEY = "_otel_timeout"
-
-# Set by _wrap_async_task while it runs, read by _on_pre_enqueue. Lets the signal
-# handler tell "wrap is live, enrich its span" from "wrap was bypassed (caller
-# pre-imported async_task before instrument() ran), fall back to a tiny span".
-_ACTIVE_PRODUCER_SPAN: contextvars.ContextVar[Any] = contextvars.ContextVar(
-    "_otel_django_q2_active_producer_span",
-    default=None,
-)
-
-# Mirrors the destination value `_on_pre_enqueue` writes onto the span so the
-# wrap's finally block can label the publish histogram with the *resolved*
-# cluster (django-q2 fills task["cluster"] in from Q_CLUSTER defaults when the
-# caller didn't pass `cluster=`). Without this we'd record histogram samples
-# under `default` while the span carries `sample-cluster` — same task, two
-# stories. Reset alongside _ACTIVE_PRODUCER_SPAN to stay symmetric.
-_RESOLVED_DESTINATION: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "_otel_django_q2_resolved_destination",
-    default=None,
-)
 
 
 @dataclass(eq=False, slots=True)
@@ -174,7 +144,7 @@ _OPEN_PUBLISHES: contextvars.ContextVar[tuple[_OpenPublish, ...]] = contextvars.
 )
 
 # The innermost `async_task` call that is running through the wrapper in the
-# current context, if any — see `_guard_async_task`.
+# current context, if any — see `_wrap_async_task`.
 _GUARDED_CALL: contextvars.ContextVar[_GuardedCall | None] = contextvars.ContextVar(
     "_otel_django_q2_guarded_call",
     default=None,
@@ -191,8 +161,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # Without this guard a second `DjangoQ2Instrumentor()` — the
         # `DjangoQ2Instrumentor().uninstrument()` teardown, or a second
         # `AppConfig` calling `instrument()` — would reset the state of the live
-        # instrumentation below: which signals are connected, the broker type,
-        # the worker name, the bookkeeping of tasks in flight.
+        # instrumentation below: the worker name, the bookkeeping of tasks in
+        # flight.
         if getattr(self, "_state_initialized", False):
             return
         self._state_initialized = True
@@ -204,53 +174,23 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # span as `django_q2.worker` / `messaging.client.id`. Producers don't
         # know which worker will pick a task up, so they don't get this.
         self._worker_name: str | None = None
-        # Resolved once from django-q2's broker-selection precedence (Conf.BROKER_CLASS
-        # → IRON_MQ → SQS → ORM → MONGO → redis default) at `_instrument()` time.
-        # Stamped on every PRODUCER and CONSUMER span as `django_q2.broker.type` so
-        # operators can split observability by backend without out-of-band metadata
-        # (e.g. distinguishing orm-broker latency from redis-broker latency in a
-        # multi-cluster fleet, or proving an orm→redis migration is taking effect).
-        # Kept off the metric labels deliberately: single-broker fleets — the
-        # common case — would carry a constant column on every histogram series
-        # forever, and removing a label later is a breaking change for downstream
-        # dashboards. Adding the dimension to spans is non-breaking.
-        self._broker_type: str | None = None
         # Per-chain attach tokens keyed by the just-finished task["id"]. Populated
-        # by `_on_pre_chain_progress` (juice-fork only) and drained by
+        # by `_on_pre_chain_progress` and drained by
         # `_on_post_chain_progress`. Holds the consumer-context attach token so
         # the next link's PRODUCER span lands as a child of the previous link's
         # CONSUMER span — matching the in-task async_task cascade shape.
         self._chain_progress_tokens: dict[str, object] = {}
-        # Flipped True in `_instrument()` iff the juice fork's chain-progress
-        # signals are importable. Lets `_uninstrument()` skip a disconnect that
-        # would raise on upstream django-q2 (where the signals don't exist).
-        self._chain_signals_connected: bool = False
-        # Flipped True in `_instrument()` iff the installed `django_q` exposes
-        # `post_enqueue`. While True the PRODUCER span and the publish histogram
-        # come from the `pre_enqueue` / `post_enqueue` pair; while False they
-        # come from the `async_task` wrapper, as they always did.
-        self._enqueue_signals_connected: bool = False
 
     def instrumentation_dependencies(self) -> Collection[str]:
         return _instruments
 
-    def _check_dependency_conflicts(self) -> DependencyConflict | None:
-        # `BaseInstrumentor`'s default `_check_dependency_conflicts` checks
-        # only `instrumentation_dependencies()` (an "all-of" list). Our case
-        # needs "any-of" semantics: upstream `django-q2` and the fork
-        # `django-q2-full-of-juice` ship the same `django_q` import package
-        # under different PyPI distribution names — only one is ever installed,
-        # and either one is enough for the instrumentor to function. Without
-        # this override, installing the fork instead of upstream would surface
-        # as `DependencyConflict: requested "django-q2 >= 1.10.0" but found
-        # "None"` and `instrument()` would silently return without wiring any
-        # signals.
-        return get_dependency_conflicts((), deps_any=_instruments_any)
-
     def _instrument(self, **kwargs) -> None:
         from django_q.signals import (
+            post_chain_progress,
+            post_enqueue,
             post_execute_in_worker,
             post_spawn,
+            pre_chain_progress,
             pre_enqueue,
             pre_execute,
         )
@@ -276,9 +216,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
             unit="s",
             description="Wall-clock time spent running a django-q2 task in the worker.",
         )
-        # Producer-side counterpart. Recorded where the PRODUCER span ends (on
-        # `post_enqueue`, or in the async_task wrap when the installed django_q
-        # has no such signal) so it covers what the span covers — broker.enqueue +
+        # Producer-side counterpart. Recorded where the PRODUCER span ends, on
+        # `post_enqueue`, so it covers what the span covers — broker.enqueue +
         # signing roundtrip in async mode, full inline run in sync mode. Celery
         # records only the consumer-side; we expose both so operators can spot a
         # slow broker (publish.duration high, task.duration normal) vs slow workers.
@@ -288,80 +227,39 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
             description="Wall-clock time spent publishing a django-q2 task from the producer.",
         )
 
-        # Resolve the broker backend once. django-q2 has a single broker per
-        # cluster, so this never changes after Q_CLUSTER is loaded.
-        self._broker_type = _resolve_broker_type()
-
-        # Two ways to bracket the publish, picked by what the installed
-        # `django_q` offers:
+        # `pre_enqueue` and `post_enqueue` both fire inside `async_task`, around
+        # the signing and the broker call. The PRODUCER span opens on the first
+        # and closes on the second, whichever reference to `async_task` the
+        # caller holds — a module that ran `from django_q.tasks import async_task`
+        # before `instrument()` is timed like any other.
         #
-        # - `post_enqueue` exists (`tinuvi/django-q2-full-of-juice` >= 0.4.0). It
-        #   pairs with `pre_enqueue`: both fire inside `async_task`, around the
-        #   signing and the broker call. The PRODUCER span opens on the first and
-        #   closes on the second, whichever reference to `async_task` the caller
-        #   holds — a module that ran `from django_q.tasks import async_task`
-        #   before `instrument()` is timed like any other.
-        # - It doesn't (upstream django-q2, older fork releases): `ImportError`
-        #   is the expected outcome there. `pre_enqueue` alone would give a span
-        #   with ~0 duration, so the span comes from the wrapper and `pre_enqueue`
-        #   only enriches it.
-        try:
-            # pyrefly: ignore  # missing-module-attribute
-            from django_q.signals import post_enqueue
-        except ImportError:
-            post_enqueue = None
-        if post_enqueue is not None:
-            # Connected, and the mode settled, before the wrapper below can be
-            # called: a call that found the wrapper in place but the mode still
-            # undecided would open a span there and a second one here.
-            #
-            # The two receivers sit as close to the publish as connection order
-            # allows. `pre_enqueue`: last among the receivers connected so far,
-            # which is where `connect` puts it. `post_enqueue`: moved ahead of
-            # them. So their work stays out of the measured interval, and one
-            # that brackets the publish with a context of its own (attach on
-            # `pre_enqueue`, detach on `post_enqueue`) wraps around ours
-            # instead of crossing it. Being first on `post_enqueue` is also
-            # what keeps another receiver from skipping the close: the signal
-            # is dispatched with `send_robust`, which stops an `Exception` in
-            # one receiver from reaching the next, but not a `BaseException`
-            # (a `gevent.Timeout`, an interrupt).
-            #
-            # The receiver that closes is connected before the one that opens:
-            # a publish another thread makes between the two connections is
-            # then left alone, instead of opened with nothing there to close it.
-            _connect_ahead_of_other_receivers(post_enqueue, self._on_post_enqueue)
-            pre_enqueue.connect(self._on_pre_enqueue_open_publish, weak=False)
-            self._enqueue_signals_connected = True
-
-        # Wrap the public entry point. What the wrapper does depends on the mode
-        # settled above — see `_wrap_async_task`.
+        # The two receivers sit as close to the publish as connection order
+        # allows. `pre_enqueue`: last among the receivers connected so far,
+        # which is where `connect` puts it. `post_enqueue`: moved ahead of
+        # them. So their work stays out of the measured interval, and one
+        # that brackets the publish with a context of its own (attach on
+        # `pre_enqueue`, detach on `post_enqueue`) wraps around ours
+        # instead of crossing it. Being first on `post_enqueue` is also
+        # what keeps another receiver from skipping the close: the signal
+        # is dispatched with `send_robust`, which stops an `Exception` in
+        # one receiver from reaching the next, but not a `BaseException`
+        # (a `gevent.Timeout`, an interrupt).
+        #
+        # The receiver that closes is connected before the one that opens:
+        # a publish another thread makes between the two connections is
+        # then left alone, instead of opened with nothing there to close it.
+        _connect_ahead_of_other_receivers(post_enqueue, self._on_post_enqueue)
+        pre_enqueue.connect(self._on_pre_enqueue, weak=False)
+        # After the two receivers: the wrapper relies on them to open the span.
         wrap_function_wrapper("django_q.tasks", "async_task", self._wrap_async_task)
 
-        if post_enqueue is None:
-            pre_enqueue.connect(self._on_pre_enqueue, weak=False)
         pre_execute.connect(self._on_pre_execute, weak=False)
         post_execute_in_worker.connect(self._on_post_execute_in_worker, weak=False)
         post_spawn.connect(self._on_post_spawn, weak=False)
-
-        # `tinuvi/django-q2-full-of-juice` adds two signals on top of upstream
-        # so chain progression carries a trace context across links. Upstream
-        # django-q2 doesn't ship these — `ImportError` is the expected outcome
-        # there and degrades cleanly to the existing "chain links 2..N start
-        # fresh traces" behavior. Static type checkers only see upstream stubs,
-        # hence the suppression — the runtime guard above is the real check.
-        try:
-            # pyrefly: ignore  # missing-module-attribute
-            from django_q.signals import post_chain_progress, pre_chain_progress
-        except ImportError:
-            _logger.debug(
-                "django-q2 build does not expose chain-progress signals; "
-                "chain continuity past the first link will not be propagated"
-            )
-        else:
-            pre_chain_progress.connect(self._on_pre_chain_progress, weak=False)
-            post_chain_progress.connect(self._on_post_chain_progress, weak=False)
-            self._chain_signals_connected = True
+        # Sent around the enqueue of the next link of a chain: they carry the
+        # trace context from one link to the next.
+        pre_chain_progress.connect(self._on_pre_chain_progress, weak=False)
+        post_chain_progress.connect(self._on_post_chain_progress, weak=False)
 
         silence_cluster_routine()
         _logger.debug("DjangoQ2Instrumentor instrumented")
@@ -369,29 +267,22 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
     def _uninstrument(self, **kwargs) -> None:
         import django_q.tasks
         from django_q.signals import (
+            post_chain_progress,
+            post_enqueue,
             post_execute_in_worker,
             post_spawn,
+            pre_chain_progress,
             pre_enqueue,
             pre_execute,
         )
 
         restore_cluster_routine()
         unwrap(django_q.tasks, "async_task")
+        # The receiver that opens goes first, as it was connected last: a
+        # publish another thread makes meanwhile is never opened with
+        # nothing left to close it.
         pre_enqueue.disconnect(self._on_pre_enqueue)
-        if self._enqueue_signals_connected:
-            # The receiver that opens goes first, as it was connected last: a
-            # publish another thread makes meanwhile is never opened with
-            # nothing left to close it.
-            pre_enqueue.disconnect(self._on_pre_enqueue_open_publish)
-            # Same defensive guard as the chain-progress signals below.
-            try:
-                # pyrefly: ignore  # missing-module-attribute
-                from django_q.signals import post_enqueue
-
-                post_enqueue.disconnect(self._on_post_enqueue)
-            except ImportError:
-                pass
-            self._enqueue_signals_connected = False
+        post_enqueue.disconnect(self._on_post_enqueue)
         # With `post_enqueue` disconnected nothing would close a publish that is
         # open right now, so close the ones this context holds. A publish open
         # in another thread can't be reached from here (a ContextVar is only
@@ -402,19 +293,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         pre_execute.disconnect(self._on_pre_execute)
         post_execute_in_worker.disconnect(self._on_post_execute_in_worker)
         post_spawn.disconnect(self._on_post_spawn)
-        if self._chain_signals_connected:
-            # Defensive: the juice fork's signals were importable at
-            # `_instrument()` time; in principle the module could be re-imported
-            # against upstream between then and now, so swallow ImportError.
-            try:
-                # pyrefly: ignore  # missing-module-attribute
-                from django_q.signals import post_chain_progress, pre_chain_progress
-
-                pre_chain_progress.disconnect(self._on_pre_chain_progress)
-                post_chain_progress.disconnect(self._on_post_chain_progress)
-            except ImportError:
-                pass
-            self._chain_signals_connected = False
+        pre_chain_progress.disconnect(self._on_pre_chain_progress)
+        post_chain_progress.disconnect(self._on_post_chain_progress)
         # Detach any tokens stranded by an interrupted chain — leaving them
         # attached would leak the consumer context into unrelated work.
         for token in self._chain_progress_tokens.values():
@@ -426,59 +306,9 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         clear_task_context()
         self._task_start_times.clear()
         self._worker_name = None
-        self._broker_type = None
         _logger.debug("DjangoQ2Instrumentor uninstrumented")
 
     def _wrap_async_task(self, wrapped, instance, args, kwargs):
-        if self._enqueue_signals_connected:
-            return self._guard_async_task(wrapped, args, kwargs)
-        # args[0] is `func` — see django_q.tasks.async_task signature.
-        func = args[0] if args else kwargs.get("func")
-        func_repr = describe_func(func)
-        span = self._tracer.start_span(
-            f"async_task/{func_repr}",
-            kind=trace.SpanKind.PRODUCER,
-        )
-        # Open with the static bits — pre_enqueue (or the fallback path below)
-        # later fills in task-dict-derived attributes via _apply_task_attributes.
-        self._set_messaging_basics(span, _PRODUCER_OP, kwargs.get("cluster"), func_repr)
-        # use_span makes this PRODUCER the current context so pre_enqueue's inject()
-        # captures it as the carrier's traceparent; end_on_exit closes the span after
-        # broker.enqueue returns (or _sync finishes in sync mode) — that's the win
-        # over the old approach: real broker-publish duration on the span.
-        span_token = _ACTIVE_PRODUCER_SPAN.set(span)
-        # Seed the resolved destination with the caller's kwarg — pre_enqueue may
-        # overwrite this with the task-dict-resolved cluster once it fires.
-        dest_token = _RESOLVED_DESTINATION.set(kwargs.get("cluster") or _DEFAULT_DESTINATION)
-        publish_status = _STATE_SUCCESS
-        start_time = default_timer()
-        try:
-            with trace.use_span(span, end_on_exit=True):
-                try:
-                    return wrapped(*args, **kwargs)
-                except BaseException:
-                    # Broker publish failed (signing error, DB unreachable, validation,
-                    # ...). Tag the histogram before re-raising so dashboards can split
-                    # publish failures from publish successes.
-                    publish_status = _STATE_ERROR
-                    raise
-        finally:
-            _ACTIVE_PRODUCER_SPAN.reset(span_token)
-            # Read before resetting so we observe the value pre_enqueue stored, not
-            # the default we started with.
-            destination = _RESOLVED_DESTINATION.get() or _DEFAULT_DESTINATION
-            _RESOLVED_DESTINATION.reset(dest_token)
-            duration = max(default_timer() - start_time, 0.0)
-            self._task_publish_duration_histogram.record(
-                duration,
-                attributes={
-                    MESSAGING_DESTINATION_NAME: destination,
-                    "django_q2.func": func_repr,
-                    "status": publish_status,
-                },
-            )
-
-    def _guard_async_task(self, wrapped, args, kwargs):
         """
         Run `async_task` while the `pre_enqueue` / `post_enqueue` pair owns the PRODUCER span.
 
@@ -493,8 +323,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
           started with and the publishes it opened are closed.
         - A call that fails without reaching our `pre_enqueue` handler:
           `async_task` raised before sending the signal, or a receiver ahead
-          of ours did. No signal reports that one, so the wrapper keeps doing
-          it — see `_report_failure_before_pre_enqueue`. The two receivers
+          of ours did. No signal reports that one, so the wrapper does —
+          see `_report_failure_before_pre_enqueue`. The two receivers
           leave what it needs to tell such a call in `_GuardedCall`.
 
         A caller that holds a reference taken before `instrument()` doesn't
@@ -547,10 +377,10 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         start_time_ns: int,
         start_time: float,
     ) -> None:
-        # The span and the histogram point the wrapper has always produced for
-        # such a call — the static attributes only, since no task dict was seen
-        # — created now that the call is over. Doesn't raise an `Exception`: it
-        # runs in the wrapper's `finally`, where one would replace the caller's.
+        # The span and the histogram point of such a call — the static
+        # attributes only, since no task dict was seen — created now that the
+        # call is over. Doesn't raise an `Exception`: it runs in the wrapper's
+        # `finally`, where one would replace the caller's.
         try:
             duration = max(default_timer() - start_time, 0.0)
             func_repr = describe_func(args[0] if args else kwargs.get("func"))
@@ -573,47 +403,10 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
             _logger.exception("Failed to report an async_task call that failed before pre_enqueue")
 
     def _on_pre_enqueue(self, sender: Any, task: dict, **_: Any) -> None:
-        active = _ACTIVE_PRODUCER_SPAN.get()
-        if active is not None:
-            # Wrap is live — enrich the long-lived PRODUCER span with task-derived
-            # bits that only exist now (id, name, group, resolved cluster, ...).
-            self._apply_task_attributes(active, task)
-            # Mirror the cluster the consumer side will see (django-q2's pusher.py
-            # stamps `task["cluster"] = Conf.CLUSTER_NAME` server-side after the
-            # broker pop). If the caller didn't pass `cluster=` and Q_CLUSTER is
-            # configured, look it up so the producer span + publish histogram and
-            # the consumer span + task histogram all carry the same destination.
-            resolved_cluster = task.get("cluster") or _read_configured_cluster_name()
-            if resolved_cluster:
-                active.set_attribute(MESSAGING_DESTINATION_NAME, resolved_cluster)
-                _RESOLVED_DESTINATION.set(resolved_cluster)
-            _stash_timeout(task)
-            self._inject_carrier(task)
-            return
-
-        # Fallback path: caller imported async_task before instrument() ran, so the
-        # wrap was bypassed for this call. We still emit a PRODUCER span (with
-        # near-zero duration) so cascading and trace shape stay correct.
-        func_repr = describe_func(task.get("func"))
-        span = self._tracer.start_span(
-            f"async_task/{func_repr}",
-            kind=trace.SpanKind.PRODUCER,
-        )
-        try:
-            self._set_messaging_basics(span, _PRODUCER_OP, task.get("cluster"), func_repr)
-            self._apply_task_attributes(span, task)
-            _stash_timeout(task)
-            with trace.use_span(span, end_on_exit=False):
-                self._inject_carrier(task)
-        finally:
-            span.end()
-
-    def _on_pre_enqueue_open_publish(self, sender: Any, task: dict, **_: Any) -> None:
-        # `pre_enqueue` receiver used when the installed django_q also sends
-        # `post_enqueue`. Opens the PRODUCER span and makes it the current
-        # context, so the carrier injected below points at it and whatever runs
-        # until `post_enqueue` (signing, the broker's INSERT, the inline run in
-        # sync mode) lands under it.
+        # Opens the PRODUCER span and makes it the current context, so the
+        # carrier injected below points at it and whatever runs until
+        # `post_enqueue` (signing, the broker's INSERT, the inline run in sync
+        # mode) lands under it.
         span = None
         token = None
         previous_context = None
@@ -623,9 +416,9 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         try:
             func_repr = describe_func(task.get("func"))
             task_id = task.get("id")
-            # Same resolution as the wrapper path: the caller's cluster, else the
-            # configured Q_CLUSTER name (what the consumer side will report),
-            # else the "default" sentinel. Span and histogram share the value.
+            # The caller's cluster, else the configured Q_CLUSTER name (what the
+            # consumer side will report), else the "default" sentinel. Span and
+            # histogram share the value.
             destination = task.get("cluster") or _read_configured_cluster_name() or _DEFAULT_DESTINATION
             previous_context = context_api.get_current()
             if call is not None:
@@ -695,8 +488,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # `exc_info` is `None` when `async_task` is about to return, or the
         # `sys.exc_info()` triple of the exception that is about to leave it —
         # same convention as `post_execute_in_worker`. In sync mode that is any
-        # exception leaving the inline run, a later chain link's included: the
-        # same reading the wrapper's span has always had.
+        # exception leaving the inline run, a later chain link's included.
         released = False
         try:
             exc = _live_exception_from(exc_info)
@@ -825,8 +617,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         span.set_attribute(MESSAGING_OPERATION_TYPE, op_type)
         span.set_attribute(MESSAGING_DESTINATION_NAME, destination or _DEFAULT_DESTINATION)
         span.set_attribute("django_q2.func", func_repr)
-        if self._broker_type:
-            span.set_attribute("django_q2.broker.type", self._broker_type)
+        span.set_attribute("django_q2.broker.type", _BROKER_TYPE)
 
     def _apply_task_attributes(self, span, task: dict) -> None:
         """
@@ -868,16 +659,14 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         chain = task.get("chain")
         if isinstance(chain, list):
             span.set_attribute("django_q2.chain_length", len(chain))
-        # `task["attempt"]` is stamped by the juice fork's pusher on every
-        # dequeue: 1 on first delivery, 2..N on re-deliveries (the broker
-        # re-pops when the worker didn't ack before `Conf.RETRY` elapsed).
-        # Upstream `django-q2 1.10.x` doesn't populate this field — absent
-        # then stamps no attribute, which is the cleanest "no instrumentation
-        # signal for retries" indicator we can give dashboards.
+        # `task["attempt"]` is stamped by the pusher on every dequeue: 1 on
+        # first delivery, 2..N on re-deliveries (the broker re-pops when the
+        # worker didn't ack before `Conf.RETRY` elapsed). Absent in sync mode,
+        # which doesn't go through the pusher.
         #
-        # Stamped on first delivery too: gating on `>1` would make
-        # "field absent" ambiguous (no retries vs no instrumentation). We pay
-        # one extra constant column on attempt-1 spans for the disambiguation.
+        # Stamped on first delivery too: gating on `>1` would make "field
+        # absent" ambiguous (no retries vs never delivered by the broker). We
+        # pay one extra constant column on attempt-1 spans for the disambiguation.
         #
         # Deliberately not added to histogram labels — most tasks succeed on
         # attempt 1, so the column would be a constant on every series.
@@ -978,14 +767,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         exc_info: Any = None,
         **_: Any,
     ) -> None:
-        # `exc_info` is the juice fork's `sys.exc_info()` triple, forwarded from
-        # `django_q/worker.py`'s except block (the fork sends `None` on success).
-        # Upstream `django-q2 1.10.x` doesn't send the kwarg at all — the default
-        # keeps the handler signature-compatible there. We prefer the live
-        # exception when it's present (richer event shape: cause chains, notes,
-        # subclass-specific repr) and fall back to parsing `task["result"]`
-        # otherwise — that fallback is the only source of data on upstream and
-        # in the rare juice case where the kwarg is malformed.
+        # `exc_info` is the `sys.exc_info()` triple of the exception the task
+        # raised, `None` on success.
         task_id = task.get("id")
         if task_id is None:
             return
@@ -1008,13 +791,11 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
                     span.set_attribute("django_q2.state", _STATE_SUCCESS)
                 elif success is False:
                     span.set_attribute("django_q2.state", _STATE_ERROR)
-                    _record_failure(span, task.get("result"), exc_info)
+                    _record_failure(span, exc_info)
             # Overwrite the carrier with a traceparent that points at the CONSUMER
-            # span we're about to close. Done unconditionally — on upstream
-            # django-q2 nothing reads the carrier post-task and the extra dict
-            # write is cheap; on the juice fork it's load-bearing for chain
-            # continuity (the monitor's chain-progress signal will re-extract
-            # this so the next link's PRODUCER span parents under this CONSUMER).
+            # span we're about to close: the monitor's chain-progress signal
+            # extracts it, so that the next link's PRODUCER span parents under
+            # this CONSUMER.
             self._inject_carrier(task)
         finally:
             activation.__exit__(None, None, None)
@@ -1041,12 +822,11 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         self._task_duration_histogram.record(duration, attributes=attributes)
 
     def _on_pre_chain_progress(self, sender: Any, task: dict, **_: Any) -> None:
-        # Juice-fork-only path. django-q2's monitor process fires this around
-        # `async_chain(...)` after a link completes. The just-finished task's
-        # carrier was re-injected by `_on_post_execute_in_worker` with the
-        # CONSUMER span as current — so attaching it here parents the next
-        # link's PRODUCER span under that CONSUMER span (matching the in-task
-        # async_task cascade shape).
+        # The monitor process sends this before `async_chain(...)`, after a link
+        # completes. The just-finished task's carrier was re-injected by
+        # `_on_post_execute_in_worker` with the CONSUMER span as current — so
+        # attaching it here parents the next link's PRODUCER span under that
+        # CONSUMER span (matching the in-task async_task cascade shape).
         carrier = task.get(OTEL_CARRIER_KEY) or {}
         if not carrier:
             return
@@ -1141,8 +921,7 @@ def _release_publish(open_publishes: tuple[_OpenPublish, ...], index: int) -> No
     """
     Put back the context that was current before the publish at `index`; drop it, and all above it, from the stack.
 
-    Leaves the context as leaving `trace.use_span` does on the wrapper path:
-    both signals come from the same `async_task` call, so whatever was attached
+    Both signals come from the same `async_task` call, so whatever was attached
     since `pre_enqueue` and is still there was left behind, and goes with it.
 
     Safe to run again for a publish whose release was interrupted halfway: the
@@ -1159,7 +938,7 @@ def _release_publish(open_publishes: tuple[_OpenPublish, ...], index: int) -> No
 
 def _end_span(span: Any, exc: BaseException | None) -> None:
     """
-    End `span` the way `trace.use_span(span, end_on_exit=True)` does on the wrapper path.
+    End `span` the way `trace.use_span(span, end_on_exit=True)` does.
 
     `Exception` only, as `use_span`: a bare `BaseException` (`GeneratorExit`,
     an interrupt) isn't an error of the publish.
@@ -1216,68 +995,17 @@ def _read_configured_timeout() -> int | None:
     return value if _is_positive_int(value) else None
 
 
-def _resolve_broker_type() -> str | None:
-    """
-    Mirror django_q.brokers.get_broker's precedence to produce a stable short label.
-
-    Order (per django-q2 master, django_q/brokers/__init__.py): BROKER_CLASS →
-    IRON_MQ → SQS → ORM → MONGO → redis (the default fallback). Returns the
-    dotted path verbatim when a custom BROKER_CLASS is set so users can identify
-    their backend exactly.
-    """
-    try:
-        from django_q.conf import Conf
-    except Exception:
-        return None
-    if getattr(Conf, "BROKER_CLASS", None):
-        return Conf.BROKER_CLASS
-    if getattr(Conf, "IRON_MQ", None):
-        return "iron_mq"
-    if isinstance(getattr(Conf, "SQS", None), dict):
-        return "sqs"
-    if getattr(Conf, "ORM", None):
-        return "orm"
-    if getattr(Conf, "MONGO", None):
-        return "mongo"
-    return "redis"
-
-
-def _record_failure(span, result: Any, exc_info: Any = None) -> None:
-    # Two paths, picked by which information the producer of the signal had:
-    #
-    # 1. Juice-fork path — `django_q/worker.py` captures `sys.exc_info()` inside
-    #    the except block and forwards it as a signal kwarg. The live exception
-    #    is reachable, so we call `span.record_exception(exc)` per cause link:
-    #    one `exception` event per link in the `__cause__` / `__context__`
-    #    chain, each surfacing Python 3.11+ `add_note()` notes and any
-    #    subclass-specific repr the SDK can resolve — none of which we can
-    #    recover from a string. `record_exception` does NOT set status on its
-    #    own, so we still set `ERROR` ourselves. Description = `str(exc)` on
-    #    the outermost exception so chained exceptions surface the top-level
-    #    message (not the innermost cause's).
-    #
-    # 2. Upstream / fallback path — `django-q2 1.10.x` doesn't pass exc_info
-    #    and only hands us a string (`f"{e} : {traceback.format_exc()}"` from
-    #    worker.py). We regex-parse that into type / message / stacktrace and
-    #    emit one OTel `exception` event manually. Also the path the juice
-    #    code lands on if `exc_info` is malformed (defensive isinstance check
-    #    in `_live_exception_from`).
+def _record_failure(span, exc_info: Any) -> None:
+    # One `exception` event per link of the cause chain. `record_exception` does
+    # NOT set the status on its own. Its description is `str(exc)` of the outermost
+    # exception, so chained exceptions surface the top-level message (not the
+    # innermost cause's).
     exc = _live_exception_from(exc_info)
-    if exc is not None:
-        _record_exception_chain(span, exc)
-        span.set_status(Status(StatusCode.ERROR, description=str(exc) or None))
+    if exc is None:
+        span.set_status(Status(StatusCode.ERROR))
         return
-    message, exception_type, stacktrace = parse_worker_result(result)
-    span.set_status(Status(StatusCode.ERROR, description=message))
-    event_attrs: dict[str, str] = {}
-    if exception_type:
-        event_attrs[EXCEPTION_TYPE] = exception_type
-    if message:
-        event_attrs[EXCEPTION_MESSAGE] = message
-    if stacktrace:
-        event_attrs[EXCEPTION_STACKTRACE] = stacktrace
-    if event_attrs:
-        span.add_event("exception", attributes=event_attrs)
+    _record_exception_chain(span, exc)
+    span.set_status(Status(StatusCode.ERROR, description=str(exc) or None))
 
 
 def _record_exception_chain(span, exc: BaseException) -> None:
@@ -1312,9 +1040,8 @@ def _live_exception_from(exc_info: Any) -> BaseException | None:
     """
     Return the live exception out of a sys.exc_info()-style triple, or None.
 
-    Guards against the upstream case (no kwarg ⇒ None) and the defensive case
-    where a third party forwards a malformed triple (e.g. a stringified type in
-    the value slot). Either of those falls back to the string-parsing path.
+    None also for a malformed triple, such as one a third party sends with a
+    stringified type in the value slot.
     """
     if not exc_info:
         return None

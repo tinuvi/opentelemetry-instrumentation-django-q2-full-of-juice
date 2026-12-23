@@ -8,23 +8,6 @@ services:
       postgres:
         condition: service_healthy
 
-  # The same suite against `django-q2-full-of-juice`, which sends `post_enqueue`
-  # for real — `integration-tests` runs on upstream `django-q2` and emulates it
-  # (see tests/provider.py). No coverage here: the reports under tests-reports/
-  # come from the service above.
-  integration-tests-juice:
-    build:
-      context: .
-      args:
-        # 0.4.0 is the first release with `post_enqueue`.
-        DJANGO_Q_PROVIDER: "django-q2-full-of-juice==0.5.0"
-    volumes:
-      - .:/app
-    command: ["python", "manage.py", "test", "--noinput", "--parallel"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-
   postgres:
     image: postgres:18-alpine
     environment:

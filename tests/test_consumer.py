@@ -74,7 +74,7 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertEqual(span.attributes["messaging.system"], "django_q2")
         self.assertEqual(span.attributes["messaging.destination.name"], "test-cluster")
         self.assertEqual(span.attributes["messaging.operation.type"], "process")
-        # The legacy `messaging.operation` key was deprecated by upstream semconv
+        # The legacy `messaging.operation` key was deprecated by semconv
         # in favour of `messaging.operation.type`. We don't emit it, and we guard
         # against a regression that quietly reintroduces it (it would show up as
         # duplicate data on dashboards that key on operation type).
@@ -155,7 +155,7 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertEqual(consumer.attributes["django_q2.timeout"], 60)
 
     def test_pre_execute_stamps_attempt_attribute_when_present(self):
-        # Juice fork: `django_q/pusher.py` stamps the next-attempt number onto
+        # `django_q/pusher.py` stamps the next-attempt number onto
         # the task dict before pre_execute fires. The handler reads it
         # verbatim — including N >= 2 on re-deliveries, which is the whole
         # reason this attribute exists.
@@ -168,8 +168,8 @@ class PreExecuteConsumerStartTests(TestBase):
 
     def test_pre_execute_stamps_attempt_one_on_first_delivery(self):
         # Don't gate on `>1`: stamping on attempt 1 too lets dashboards filter
-        # "attempt > 1" themselves AND keeps "field absent" a clean
-        # upstream/sync-mode signal (no instrumentation for retries).
+        # "attempt > 1" themselves AND keeps "field absent" a clean sync-mode
+        # signal (the task never went through the broker).
         task = self._build_task(attempt=1)
         pre_execute.send(sender="django_q", func=lambda: None, task=task)
         post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
@@ -178,9 +178,7 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertEqual(consumer.attributes["django_q2.attempt"], 1)
 
     def test_pre_execute_omits_attempt_when_absent(self):
-        # Upstream `django-q2 1.10.x` doesn't stamp the field. Sync-mode bypasses
-        # the pusher entirely even on the fork. Either way: no attribute, so
-        # operators reading dashboards know they're not on the fork's pusher path.
+        # Sync mode bypasses the pusher, which is what stamps the field.
         task = self._build_task()
         self.assertNotIn("attempt", task)
 
@@ -191,8 +189,7 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertNotIn("django_q2.attempt", consumer.attributes)
 
     def test_pre_execute_ignores_non_positive_attempt(self):
-        # `attempt=0` should never reach us (the fork's formula always yields
-        # >= 1), but the `_is_positive_int` guard turns a defensive accident
+        # `attempt=0` should never reach us (the pusher always stamps >= 1), but the `_is_positive_int` guard turns a defensive accident
         # into "attribute not stamped" — the safer side. Same shape as the
         # `timeout` defenses.
         for bad in (0, -1, True, False, None, "1"):
@@ -211,10 +208,7 @@ class PreExecuteConsumerStartTests(TestBase):
                 )
                 self.assertNotIn("django_q2.attempt", consumer.attributes)
 
-    def test_pre_execute_sets_broker_type_from_configured_orm_backend(self):
-        # testapp settings: `"orm": "default"` ⇒ broker.type resolves to "orm" at
-        # _instrument() time and is stamped on the consumer span (and on the producer,
-        # tested separately). Mirrors django-q2's get_broker precedence.
+    def test_pre_execute_sets_broker_type(self):
         task = self._build_task()
         pre_execute.send(sender="django_q", func=lambda: None, task=task)
         post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
@@ -360,59 +354,10 @@ class PostExecuteInWorkerEndTests(TestBase):
         self.assertEqual(consumer.attributes["django_q2.state"], "success")
         self.assertIsNone(retrieve_task_context(task["id"]))
 
-    def test_failure_without_exc_info_falls_back_to_string_parsing(self):
-        # Upstream `django-q2 1.10.x` doesn't pass an `exc_info` kwarg on
-        # `post_execute_in_worker` — the handler must still recover the
-        # exception shape from `task["result"]` (the regex-parse fallback).
-        task = self._build_task()
-
-        pre_execute.send(sender="django_q", func=lambda: None, task=task)
-        task["success"] = False
-        task["result"] = (
-            "boom! : Traceback (most recent call last):\n"
-            '  File "/app/tests/fixtures.py", line 17, in boom\n'
-            '    raise RuntimeError("boom!")\n'
-            "RuntimeError: boom!"
-        )
-        post_execute_in_worker.send(sender="django_q", func=None, task=task)
-
-        consumer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.CONSUMER)
-        self.assertEqual(consumer.status.status_code, StatusCode.ERROR)
-        self.assertEqual(consumer.status.description, "boom!")
-        self.assertEqual(consumer.attributes["django_q2.state"], "error")
-        self.assertEqual(len(consumer.events), 1)
-        event = consumer.events[0]
-        self.assertEqual(event.name, "exception")
-        self.assertEqual(event.attributes["exception.type"], "RuntimeError")
-        self.assertEqual(event.attributes["exception.message"], "boom!")
-        self.assertIn("RuntimeError: boom!", event.attributes["exception.stacktrace"])
-
-    def test_failure_without_traceback_separator_records_status_only(self):
-        task = self._build_task()
-
-        pre_execute.send(sender="django_q", func=lambda: None, task=task)
-        task["success"] = False
-        task["result"] = "just-an-error-string"
-        post_execute_in_worker.send(sender="django_q", func=None, task=task)
-
-        consumer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.CONSUMER)
-        self.assertEqual(consumer.status.status_code, StatusCode.ERROR)
-        self.assertEqual(consumer.status.description, "just-an-error-string")
-        # No traceback in the input ⇒ we still emit an event with just the message.
-        self.assertEqual(len(consumer.events), 1)
-        event = consumer.events[0]
-        self.assertEqual(event.attributes["exception.message"], "just-an-error-string")
-        self.assertNotIn("exception.type", event.attributes)
-        self.assertNotIn("exception.stacktrace", event.attributes)
-
-    def test_failure_with_live_exception_uses_record_exception(self):
-        # Juice fork path: `django_q/worker.py` forwards `sys.exc_info()` as a
-        # signal kwarg. The handler must prefer the live exception over
-        # `task["result"]` and let the SDK emit the standard `exception` event
-        # via `record_exception`. The status description must be `str(exc)` —
-        # not the `" : "` split prefix from the formatted string — so dashboards
-        # see the exception's real top-level message even when it spans
-        # multiple lines.
+    def test_failure_records_the_exception_and_its_message(self):
+        # The status description is `str(exc)`, not the prefix of the formatted
+        # `task["result"]`, so dashboards see the exception's real top-level
+        # message even when it spans multiple lines.
         task = self._build_task()
         pre_execute.send(sender="django_q", func=lambda: None, task=task)
 
@@ -423,9 +368,8 @@ class PostExecuteInWorkerEndTests(TestBase):
 
             live_exc_info = sys.exc_info()
 
-        # `task["result"]` carries a deliberately *different* message so we
-        # can prove the live exception wins. If the handler regressed and used
-        # the string path, the description would be "different-from-live".
+        # `task["result"]` carries a deliberately *different* message: nothing
+        # is to be read from it.
         post_execute_in_worker.send(
             sender="django_q",
             func=None,
@@ -442,17 +386,12 @@ class PostExecuteInWorkerEndTests(TestBase):
         self.assertEqual(event.name, "exception")
         self.assertEqual(event.attributes["exception.type"], "RuntimeError")
         self.assertEqual(event.attributes["exception.message"], "boom-live")
-        # The SDK fills `exception.stacktrace` from the live traceback — that's
-        # the bit that's strictly richer than the string-parse fallback (real
-        # frames, no formatting drift).
         self.assertIn("RuntimeError: boom-live", event.attributes["exception.stacktrace"])
 
     def test_failure_with_chained_cause_records_each_link(self):
-        # Load-bearing test for why the live-exception path exists at all:
-        # `raise B from A` produces a cause chain (`__cause__`) that the SDK's
-        # `record_exception` walks, emitting one `exception` event per link.
-        # The string-parse fallback can only see the outer exception — without
-        # this assertion, the live path is indistinguishable from the fallback.
+        # `raise B from A` produces a cause chain (`__cause__`). The SDK's
+        # `record_exception` emits a single event, for `B`: the instrumentor
+        # walks the chain and emits one per link.
         task = self._build_task()
         pre_execute.send(sender="django_q", func=lambda: None, task=task)
 
@@ -476,9 +415,7 @@ class PostExecuteInWorkerEndTests(TestBase):
         consumer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.CONSUMER)
         self.assertEqual(consumer.status.status_code, StatusCode.ERROR)
         self.assertEqual(consumer.status.description, "outer-failure")
-        # Two exception events — one per cause link. The order the SDK emits
-        # them in is "outermost first" (the exception we passed, then its
-        # __cause__).
+        # Two exception events — one per cause link, outermost first.
         self.assertEqual(len(consumer.events), 2)
         types = [event.attributes["exception.type"] for event in consumer.events]
         messages = [event.attributes["exception.message"] for event in consumer.events]
@@ -521,10 +458,8 @@ class PostExecuteInWorkerEndTests(TestBase):
             self.assertIn("retryable=True", event.attributes["exception.stacktrace"])
 
     def test_success_path_with_exc_info_none_kwarg_is_noop(self):
-        # The juice fork always passes the kwarg, including `exc_info=None` on
-        # success. The handler must treat that exactly like upstream's no-kwarg
-        # success path: no exception event, no error status, `django_q2.state`
-        # stamped "success".
+        # The worker always passes the kwarg, `exc_info=None` on success: no
+        # exception event, no error status, `django_q2.state` stamped "success".
         task = self._build_task()
         pre_execute.send(sender="django_q", func=lambda: None, task=task)
         post_execute_in_worker.send(
@@ -539,36 +474,38 @@ class PostExecuteInWorkerEndTests(TestBase):
         self.assertEqual(consumer.events, ())
         self.assertEqual(consumer.attributes["django_q2.state"], "success")
 
-    def test_failure_with_malformed_exc_info_falls_back_to_string(self):
-        # Defensive: if a third party (or a future fork variant) forwards a
-        # malformed triple where the value slot isn't a BaseException, the
-        # handler must NOT crash and must fall back to the string-parsing
-        # path so the event is still emitted.
-        task = self._build_task()
-        pre_execute.send(sender="django_q", func=lambda: None, task=task)
-        bad_exc_info = ("RuntimeError", "not-an-exception", None)
-        post_execute_in_worker.send(
-            sender="django_q",
-            func=None,
-            task={
-                **task,
-                "success": False,
-                "result": ("boom-from-string : Traceback (most recent call last):\nRuntimeError: boom-from-string"),
-            },
-            exc_info=bad_exc_info,
-        )
+    def test_failure_without_a_usable_exception_records_the_status_only(self):
+        # The worker always sends the exception of a task that failed. A third
+        # party that sends the signal may not, or may send a malformed triple.
+        # `task["result"]` isn't read in its place.
+        for case, extra in {
+            "no exc_info": {},
+            "malformed exc_info": {"exc_info": ("RuntimeError", "not-an-exception", None)},
+        }.items():
+            with self.subTest(case):
+                self.memory_exporter.clear()
+                task = self._build_task()
+                pre_execute.send(sender="django_q", func=lambda: None, task=task)
+                post_execute_in_worker.send(
+                    sender="django_q",
+                    func=None,
+                    task={
+                        **task,
+                        "success": False,
+                        "result": "boom : Traceback (most recent call last):\nRuntimeError: boom",
+                    },
+                    **extra,
+                )
 
-        consumer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.CONSUMER)
-        self.assertEqual(consumer.status.status_code, StatusCode.ERROR)
-        self.assertEqual(consumer.status.description, "boom-from-string")
-        self.assertEqual(len(consumer.events), 1)
-        event = consumer.events[0]
-        self.assertEqual(event.attributes["exception.type"], "RuntimeError")
-        self.assertEqual(event.attributes["exception.message"], "boom-from-string")
+                (consumer,) = self.memory_exporter.get_finished_spans()
+                self.assertEqual(consumer.status.status_code, StatusCode.ERROR)
+                self.assertIsNone(consumer.status.description)
+                self.assertEqual(consumer.events, ())
+                self.assertEqual(consumer.attributes["django_q2.state"], "error")
 
     def test_sync_error_branch_missing_success_key_is_tolerated(self):
-        # Mirrors worker.py:113 — sync error path may emit post_execute_in_worker
-        # before task["success"] / task["result"] / task["stopped"] are set.
+        # In sync mode the worker sends post_execute_in_worker for a failure before
+        # task["success"] / task["result"] / task["stopped"] are set.
         task = self._build_task()
 
         pre_execute.send(sender="django_q", func=lambda: None, task=task)
@@ -590,13 +527,12 @@ class PostExecuteInWorkerEndTests(TestBase):
         self.assertEqual(self.memory_exporter.get_finished_spans(), ())
 
     def test_post_execute_reinjects_carrier_with_consumer_span_context(self):
-        # Re-injection is the load-bearing piece of juice-fork chain continuity:
+        # Re-injection is the load-bearing piece of chain continuity:
         # the carrier on the task dict must end with a traceparent that points
         # at the CONSUMER span we just closed (not the PRODUCER one originally
         # injected at pre_enqueue time). When `pre_chain_progress` fires for the
         # next chain link it extracts THIS carrier, so the link parents under
-        # the previous consumer. Done unconditionally — harmless on upstream,
-        # load-bearing on the fork. See HANDOFF.md.
+        # the previous consumer.
         original_trace_id = 0x11112222333344445555666677778888
         original_span_id = 0xAAAABBBBCCCCDDDD
         task = {

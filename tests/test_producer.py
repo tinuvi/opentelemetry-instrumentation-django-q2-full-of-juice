@@ -11,7 +11,7 @@ from opentelemetry.test.test_base import TestBase
 
 from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
 from opentelemetry_instrumentation_django_q2.utils import OTEL_CARRIER_KEY
-from tests.provider import ProviderWithoutPostEnqueue, ProviderWithPostEnqueue, send_post_enqueue
+from tests.helpers import send_post_enqueue
 
 
 def async_task(*args, **kwargs):
@@ -20,12 +20,12 @@ def async_task(*args, **kwargs):
     return django_q.tasks.async_task(*args, **kwargs)
 
 
-class ProducerSpanLifecycleTests(ProviderWithoutPostEnqueue, TestBase, TestCase):
+class ProducerSpanLifecycleTests(TestBase, TestCase):
     """
-    PRODUCER span lifecycle is owned by the async_task wrap.
+    PRODUCER span lifecycle is owned by the `pre_enqueue` / `post_enqueue` pair.
 
-    The wrap opens the span and the wrapped async_task returning closes it, so
-    the span brackets broker.enqueue (or _sync in sync mode).
+    The first opens the span and the second closes it, so the span brackets
+    broker.enqueue (or _sync in sync mode).
     """
 
     def setUp(self):
@@ -55,7 +55,7 @@ class ProducerSpanLifecycleTests(ProviderWithoutPostEnqueue, TestBase, TestCase)
         producer = self._producer_span()
         self.assertEqual(producer.attributes["messaging.system"], "django_q2")
         self.assertEqual(producer.attributes["messaging.operation.type"], "publish")
-        # The legacy `messaging.operation` key was deprecated by upstream semconv
+        # The legacy `messaging.operation` key was deprecated by semconv
         # in favour of `messaging.operation.type`. Guard the producer side against
         # a regression that would re-emit it.
         self.assertNotIn("messaging.operation", producer.attributes)
@@ -69,11 +69,7 @@ class ProducerSpanLifecycleTests(ProviderWithoutPostEnqueue, TestBase, TestCase)
         self.assertIn("messaging.message.id", producer.attributes)
         self.assertIn("django_q2.task.name", producer.attributes)
 
-    def test_producer_span_has_broker_type_from_configured_orm_backend(self):
-        # testapp's Q_CLUSTER uses `"orm": "default"`. The instrumentor resolves the
-        # backend once at _instrument() time and stamps `django_q2.broker.type` on
-        # every span via _set_messaging_basics — operators can split observability
-        # by broker without out-of-band metadata.
+    def test_producer_span_has_broker_type(self):
         async_task("tests.fixtures.noop", sync=True)
 
         producer = self._producer_span()
@@ -98,7 +94,7 @@ class ProducerSpanLifecycleTests(ProviderWithoutPostEnqueue, TestBase, TestCase)
 
     def test_producer_span_duration_includes_wrapped_call(self):
         # Patch SignedPackage.dumps to add measurable latency — proves the PRODUCER
-        # span actually brackets the inside of async_task, not just pre_enqueue.
+        # span actually brackets what async_task does after pre_enqueue.
         from django_q.signing import SignedPackage
 
         real_dumps = SignedPackage.dumps
@@ -198,37 +194,32 @@ class ProducerSpanLifecycleTests(ProviderWithoutPostEnqueue, TestBase, TestCase)
         self.assertIn("add", producer.attributes["django_q2.func"])
 
 
-class PreEnqueueHandlerTests(ProviderWithoutPostEnqueue, TestBase):
-    """
-    Narrow tests for the pre_enqueue handler in isolation.
-
-    It sets attributes on the currently-active PRODUCER span (opened by the wrap)
-    and injects the carrier; we simulate the wrap by opening a span first.
-    """
+class PreEnqueueHandlerTests(TestBase):
+    """Narrow tests for the pre_enqueue handler: the span it opens and the carrier it injects."""
 
     def setUp(self):
         super().setUp()
         self.instrumentor = DjangoQ2Instrumentor()
         self.instrumentor.instrument(tracer_provider=self.tracer_provider)
-        self._tracer = self.tracer_provider.get_tracer("test-pre-enqueue")
 
     def tearDown(self):
         self.instrumentor.uninstrument()
         super().tearDown()
 
-    def test_handler_writes_message_id_to_current_span(self):
+    def test_handler_writes_message_id_to_the_span_it_opens(self):
         task = {"id": "abc-123", "name": "n", "func": "f", "args": (), "kwargs": {}}
-        with self._tracer.start_as_current_span("fake-producer", kind=trace.SpanKind.PRODUCER):
-            pre_enqueue.send(sender="django_q", task=task)
+        pre_enqueue.send(sender="django_q", task=task)
+        send_post_enqueue(task)
 
-        span = self.memory_exporter.get_finished_spans()[0]
+        (span,) = self.memory_exporter.get_finished_spans()
+        self.assertEqual(span.kind, trace.SpanKind.PRODUCER)
         self.assertEqual(span.attributes["messaging.message.id"], "abc-123")
 
-    def test_handler_injects_carrier_even_without_recording_span(self):
-        # No surrounding span — handler should still inject without raising.
+    def test_handler_injects_carrier_without_a_surrounding_span(self):
         task = {"id": "x", "name": "n", "func": "f", "args": (), "kwargs": {}}
         pre_enqueue.send(sender="django_q", task=task)
-        self.assertIn(OTEL_CARRIER_KEY, task)
+        send_post_enqueue(task)
+        self.assertIn("traceparent", task[OTEL_CARRIER_KEY])
 
     def test_handler_preserves_existing_carrier_keys(self):
         task = {
@@ -239,14 +230,14 @@ class PreEnqueueHandlerTests(ProviderWithoutPostEnqueue, TestBase):
             "kwargs": {},
             OTEL_CARRIER_KEY: {"x-custom": "preexisting"},
         }
-        with self._tracer.start_as_current_span("fake-producer", kind=trace.SpanKind.PRODUCER):
-            pre_enqueue.send(sender="django_q", task=task)
+        pre_enqueue.send(sender="django_q", task=task)
+        send_post_enqueue(task)
 
         self.assertEqual(task[OTEL_CARRIER_KEY]["x-custom"], "preexisting")
         self.assertIn("traceparent", task[OTEL_CARRIER_KEY])
 
 
-class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
+class ProducerExtraAttributeTests(TestBase):
     """
     The `django_q2.*` attribute pack.
 
@@ -258,33 +249,32 @@ class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
         super().setUp()
         self.instrumentor = DjangoQ2Instrumentor()
         self.instrumentor.instrument(tracer_provider=self.tracer_provider)
-        self._tracer = self.tracer_provider.get_tracer("test-extra-attrs")
 
     def tearDown(self):
         self.instrumentor.uninstrument()
         super().tearDown()
 
-    def _send_with_active_producer(self, task: dict) -> None:
-        with self._tracer.start_as_current_span("fake-producer", kind=trace.SpanKind.PRODUCER):
-            pre_enqueue.send(sender="django_q", task=task)
+    def _publish(self, task: dict) -> None:
+        pre_enqueue.send(sender="django_q", task=task)
+        send_post_enqueue(task)
 
     def test_cached_attribute_set_when_truthy(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "cached": True})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "cached": True})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertIs(span.attributes["django_q2.cached"], True)
 
     def test_sync_attribute_set_when_truthy(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "sync": True})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "sync": True})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertIs(span.attributes["django_q2.sync"], True)
 
     def test_ack_failure_attribute_set_when_truthy(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "ack_failure": True})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "ack_failure": True})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertIs(span.attributes["django_q2.ack_failure"], True)
 
     def test_hook_attribute_set_when_string(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "hook": "tasks.callback"})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "hook": "tasks.callback"})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.attributes["django_q2.hook"], "tasks.callback")
 
@@ -294,58 +284,58 @@ class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
         def some_hook():
             pass
 
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "hook": some_hook})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "hook": some_hook})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.hook", span.attributes)
 
     def test_iter_count_attribute_set_when_positive_int(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 5})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 5})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.attributes["django_q2.iter_count"], 5)
 
     def test_iter_count_skipped_for_zero(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 0})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 0})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.iter_count", span.attributes)
 
     def test_chain_length_attribute_set_when_chain_list_present(self):
-        self._send_with_active_producer(
+        self._publish(
             {"id": "x", "func": "f", "args": (), "kwargs": {}, "chain": ["task_b", "task_c"]},
         )
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.attributes["django_q2.chain_length"], 2)
 
     def test_chain_length_zero_when_chain_empty_list(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "chain": []})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "chain": []})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.attributes["django_q2.chain_length"], 0)
 
     def test_chain_attribute_skipped_when_not_a_list(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "chain": None})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "chain": None})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.chain_length", span.attributes)
 
     def test_timeout_attribute_set_when_caller_passes_positive_int(self):
         # The producer-side stamp only sees what the caller passed (no Conf fallback
         # — the producer doesn't see worker config). 30 seconds is a realistic budget.
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": 30})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": 30})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.attributes["django_q2.timeout"], 30)
 
     def test_timeout_attribute_skipped_when_value_is_zero(self):
         # 0 is not a meaningful budget — stamping it would lie about "duration ≥ timeout"
         # alerting queries (any non-instant task would falsely look over-budget).
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": 0})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": 0})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.timeout", span.attributes)
 
     def test_timeout_attribute_skipped_when_value_is_negative(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": -1})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": -1})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.timeout", span.attributes)
 
     def test_timeout_attribute_skipped_when_value_is_none(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": None})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": None})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.timeout", span.attributes)
 
@@ -353,19 +343,19 @@ class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
         # bool is a subclass of int in Python — defensively exclude so a `timeout=True`
         # doesn't land as `django_q2.timeout=1`. django-q2 doesn't accept booleans
         # here, so this is paranoia; cheap to guard, hard to recover from later.
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": True})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "timeout": True})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertNotIn("django_q2.timeout", span.attributes)
 
     def test_attempt_attribute_set_when_present_in_task_dict(self):
         # Symmetric with the consumer side. The first PRODUCER span in a web
-        # process won't carry the field (the fork's pusher stamps it on dequeue,
+        # process won't carry the field (the pusher stamps it on dequeue,
         # before pre_execute — but pre_enqueue fires *before* the broker
         # round-trip on the producer end). The field DOES appear on tasks
         # re-enqueued from inside a worker (chain progression, fan-out from a
         # consumer), where `task["attempt"]` is already populated. Stamping
         # symmetrically keeps the attribute pack in lockstep on both ends.
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}, "attempt": 2})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "attempt": 2})
         span = self.memory_exporter.get_finished_spans()[0]
         self.assertEqual(span.attributes["django_q2.attempt"], 2)
 
@@ -375,9 +365,7 @@ class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
         # cheap and pins the shared `_apply_task_attributes` contract.
         for bad in (0, -1, True, False, None, "1"):
             with self.subTest(bad=bad):
-                self._send_with_active_producer(
-                    {"id": f"x-{bad}", "func": "f", "args": (), "kwargs": {}, "attempt": bad}
-                )
+                self._publish({"id": f"x-{bad}", "func": "f", "args": (), "kwargs": {}, "attempt": bad})
                 span = next(
                     s
                     for s in self.memory_exporter.get_finished_spans()
@@ -386,7 +374,7 @@ class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
                 self.assertNotIn("django_q2.attempt", span.attributes)
 
     def test_all_optional_attributes_absent_when_task_minimal(self):
-        self._send_with_active_producer({"id": "x", "func": "f", "args": (), "kwargs": {}})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}})
         span = self.memory_exporter.get_finished_spans()[0]
         for key in (
             "django_q2.cached",
@@ -399,21 +387,3 @@ class ProducerExtraAttributeTests(ProviderWithoutPostEnqueue, TestBase):
             "django_q2.attempt",
         ):
             self.assertNotIn(key, span.attributes)
-
-
-class ProducerSpanLifecycleWithPostEnqueueTests(ProviderWithPostEnqueue, ProducerSpanLifecycleTests):
-    """
-    The same assertions, with the span owned by the `pre_enqueue` / `post_enqueue` pair.
-
-    Name, kind, attributes, carrier and what the span brackets must not depend
-    on which of the two opens and closes it.
-    """
-
-
-class ProducerExtraAttributeWithPostEnqueueTests(ProviderWithPostEnqueue, ProducerExtraAttributeTests):
-    """The `django_q2.*` attribute pack, on the span the signal pair opens and closes."""
-
-    def _send_with_active_producer(self, task: dict) -> None:
-        with self._tracer.start_as_current_span("fake-producer", kind=trace.SpanKind.PRODUCER):
-            pre_enqueue.send(sender="django_q", task=task)
-            send_post_enqueue(task)

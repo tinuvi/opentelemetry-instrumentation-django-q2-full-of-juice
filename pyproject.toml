@@ -6,7 +6,7 @@ build-backend = "poetry.core.masonry.api"
 name = "opentelemetry-instrumentation-django-q2-full-of-juice"
 # Placeholder. The publication workflow runs `poetry version $TAG_NAME` to set the real version from the git tag.
 version = "0.0.0"
-description = "OpenTelemetry instrumentation for django-q2"
+description = "OpenTelemetry instrumentation for django-q2-full-of-juice"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
@@ -29,17 +29,14 @@ dependencies = [
 
 [project.optional-dependencies]
 # The instrumented library is declared ONLY here — never as an unconditional
-# runtime dependency. `django-q2-full-of-juice` is a fork of `django-q2` that
-# ships the SAME `django_q` import package under a different PyPI name, so
-# installing both silently clobbers site-packages (issue #3). Consumers install
-# exactly ONE. Do NOT `pip install ...[instruments-any]` — that pulls BOTH and
-# recreates the clobbering. The `instruments-any` name is the upstream
-# OpenTelemetry contrib convention for "any one of these satisfies the
-# instrumentation" and is parsed by
+# runtime dependency. `django-q2-full-of-juice` ships the SAME `django_q` import
+# package as `django-q2`, so pulling it into an environment that still has
+# `django-q2` would silently clobber site-packages (issue #3). `instruments` is
+# the OpenTelemetry convention for the instrumented library, parsed by
 # opentelemetry.instrumentation.dependencies.get_dist_dependency_conflicts.
-instruments-any = [
-    "django-q2>=1.10,<2.0",
-    "django-q2-full-of-juice>=0.1.0",
+# Keep it in step with `_instruments` in package.py.
+instruments = [
+    "django-q2-full-of-juice>=0.5.0",
 ]
 
 [tool.poetry]
@@ -68,10 +65,9 @@ django-stubs = "~=6.0"
 unittest-xml-reporting = "~=4.0"
 opentelemetry-sdk = ">=1.41,<2.0"
 opentelemetry-test-utils = ">=0.62b1,<1.0"
-# Supplies a `django_q` import provider for the integration-test environment.
-# The library no longer depends on any provider at runtime (issue #3), so the
-# dev group must pick one. Dev groups never reach the published wheel metadata.
-"django-q2" = "~=1.10"
+# The instrumented library, which is not a runtime dependency (issue #3). Dev
+# groups never reach the published wheel metadata.
+django-q2-full-of-juice = "~=0.5"
 psycopg = { version = "^3.2", extras = ["binary"] }
 
 [tool.ruff]
