@@ -23,7 +23,7 @@ Two variants share this project:
 sample-project/
 ├── Dockerfile          # Upstream image — library + `django-q2` from PyPI
 ├── Dockerfile.juice    # Juice-fork image — same library, `django-q2-full-of-juice` from PyPI
-├── docker-compose.yml  # jaeger + collector + web + worker (default); + juice-web + juice-worker behind the `juice` profile
+├── docker-compose.yml  # postgres + jaeger + collector + web + worker (default); + juice-postgres + juice-web + juice-worker behind the `juice` profile
 ├── manage.py
 ├── sample/             # Django project (settings, urls, wsgi, asgi)
 ├── tasks_app/          # Django app: tasks, views, OTel bootstrap
@@ -40,10 +40,11 @@ sample can install the library from source. See `docker-compose.yml`.
   in between; the sample's web and worker push directly into Jaeger via OTLP gRPC.
 - **web** — Django `runserver` on `:8000`, exposing `POST /api/enqueue/` and `GET
   /health/`.
-- **worker** — `python manage.py qcluster` with 2 worker processes, and a SQLite
+- **worker** — `python manage.py qcluster` with 2 worker processes, and a psycopg
   instrumentation (`SAMPLE_INSTRUMENT_DATABASE`) that shows which queries of the
   cluster get a span.
-- Shared sqlite at `/data/db.sqlite3` (WAL) for the django-q2 ORM broker.
+- **postgres** — the database of the django-q2 ORM broker. Its data goes away with the
+  container.
 
 ## Run
 
@@ -58,8 +59,8 @@ docker compose --profile juice up --build
 ```
 
 The juice stack listens on `:8001` (vs `:8000` for upstream), writes to Jaeger
-under service names `juice-web` / `juice-worker`, and keeps its own sqlite
-volume so the two ORM brokers don't collide.
+under service names `juice-web` / `juice-worker`, and keeps its own
+PostgreSQL (`juice-postgres`) so the two ORM brokers don't collide.
 
 Then in another terminal:
 
@@ -112,8 +113,6 @@ background thread to die during django-q2's `fork()`. Production code should use
 
 ## Caveats
 
-- sqlite + WAL is used so two processes can share `/data/db.sqlite3`. Fine for the
-  harness — not a recommendation. Use PostgreSQL or Redis for anything real.
 - `runserver`'s auto-reloader can fork twice; the AppConfig guard against re-init keeps
   that safe.
 - Jaeger all-in-one's in-memory store loses traces when the container restarts. The

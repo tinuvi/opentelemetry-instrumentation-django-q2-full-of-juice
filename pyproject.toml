@@ -72,6 +72,7 @@ opentelemetry-test-utils = ">=0.62b1,<1.0"
 # The library no longer depends on any provider at runtime (issue #3), so the
 # dev group must pick one. Dev groups never reach the published wheel metadata.
 "django-q2" = "~=1.10"
+psycopg = { version = "^3.2", extras = ["binary"] }
 
 [tool.ruff]
 line-length = 120

@@ -145,7 +145,7 @@ test.describe('producer/consumer single task', () => {
     const producer = spanByOperation(trace, 'async_task/tasks_app.tasks.noop');
 
     // Jaeger reports duration in microseconds. A single ORM-broker enqueue hits
-    // SQLite + a signing roundtrip — comfortably above 100µs in any real setup.
+    // PostgreSQL + a signing roundtrip — comfortably above 100µs in any real setup.
     expect(producer.duration).toBeGreaterThan(100);
   });
 });

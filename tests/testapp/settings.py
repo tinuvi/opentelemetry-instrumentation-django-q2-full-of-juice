@@ -6,8 +6,13 @@ DEBUG = True
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": ":memory:",
+        "ENGINE": "django.db.backends.postgresql",
+        "HOST": "postgres",
+        "NAME": "django_q",
+        "USER": "django_q",
+        "PASSWORD": "django_q",  # noqa: S105
+        # the suites of the two providers can run at the same time
+        "TEST": {"NAME": os.environ.get("TEST_DATABASE_NAME")},
     },
 }
 

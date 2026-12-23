@@ -1104,7 +1104,7 @@ class PairingByTaskObjectTests(_PairedPublishTestCase):
 
     def test_receiver_that_rewrites_the_task_id_does_not_break_the_pair(self):
         def rewrite_the_id(sender, task, **_):
-            task["id"] = f"rewritten-{task['id']}"
+            task["id"] = f"rewritten-{task['id'][10:]}"
 
         # Connected after `instrument()`: it runs after our `pre_enqueue` handler.
         self.connect(pre_enqueue, rewrite_the_id)

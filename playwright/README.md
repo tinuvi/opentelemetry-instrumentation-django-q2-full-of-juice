@@ -13,7 +13,7 @@ the parent-child shape and attributes of the emitted spans.
 ## Prerequisites
 
 - Node.js ≥ 20
-- Docker + Docker Compose (the sample-project stack — `jaeger`, `web`, `worker` — runs
+- Docker + Docker Compose (the sample-project stack — `postgres`, `jaeger`, `web`, `worker` — runs
   in containers)
 
 ## Run locally
