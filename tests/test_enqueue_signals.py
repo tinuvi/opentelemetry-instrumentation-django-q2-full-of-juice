@@ -227,8 +227,7 @@ class PublishBetweenSignalsTests(_PairedPublishTestCase):
 
     def test_destination_resolves_to_the_configured_cluster(self):
         # Span and histogram agree with what the consumer side reports, for a
-        # reference taken before `instrument()` too (its fallback span used to
-        # say "default").
+        # reference taken before `instrument()` too.
         self.async_task_imported_before_instrument("tests.fixtures.noop", sync=True)
 
         self.assertEqual(self.only_producer_span().attributes["messaging.destination.name"], "test-cluster")

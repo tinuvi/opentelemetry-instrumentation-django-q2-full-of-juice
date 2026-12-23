@@ -6,10 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.0] - Unreleased
 
-**Breaking:** the only library supported is [`django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice), from 0.5.0 on. With such a release installed, what is emitted is the same as with 0.4.0. If you come from `django-q2`, or from a `django-q2-full-of-juice` older than 0.4.0, the changes in publish timing listed under 0.3.0 now apply to you.
+**Breaking:** the only library supported is [`django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice), from 0.5.0 on. With such a release installed, what is emitted is the same as with 0.4.0. If you come from `django-q2`, or from a `django-q2-full-of-juice` older than 0.4.0, the changes in publish timing listed under 0.3.0 now apply to you. From `django-q2`, so does what 0.2.0 lists for the fork: the links of a chain in one trace, one `exception` event per cause, and `django_q2.attempt`.
 
 ### Removed
-- **Support for the original `django-q2` and for `django-q2-full-of-juice` < 0.5.0.** With either of them `instrument()` logs a `DependencyConflict` error and instruments nothing. To move from `django-q2`, uninstall it before you install `django-q2-full-of-juice`: both ship the same `django_q` package.
+- **Support for the original `django-q2` and for `django-q2-full-of-juice` < 0.5.0.** With either of them, or with `django-q2` installed over the files of the fork, `instrument()` logs an error and instruments nothing. To move from `django-q2`, uninstall it before you install `django-q2-full-of-juice`: both ship the same `django_q` package.
 - What existed only for them: the PRODUCER span opened by the `async_task` wrapper, the near-zero-duration fallback span, and the exception read out of the text of `task["result"]`. A receiver of `post_execute_in_worker` gets the exception itself, and so does the instrumentor. The wrapper stays, as the safety net it has been since 0.3.0.
 - The values of `django_q2.broker.type` other than `"orm"`, which is the only broker `django-q2-full-of-juice` 0.5.0 has. The attribute is still on every span.
 
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **The cluster's own routine no longer produces spans.** With a database or a Redis instrumentation active, the queue poll, the cluster's status, the search for due schedules and the bookkeeping of each task and schedule were root CLIENT spans, hundreds per minute on an idle cluster. They are now suppressed: with the ORM broker on a database such as PostgreSQL, an idle cluster emits nothing. The PRODUCER and CONSUMER spans, what runs beneath them (the broker's `INSERT`, the queries of a task) and the queries of hooks and receivers on other tables are unchanged. It is automatic, on upstream `django-q2` and on the fork, and there is no option to set.
-- **Some of it still shows up**, above all the polling of the other brokers (the `BLPOP` of the Redis one) and a few statements on SQLite. Before you drop a filter of your own, check the list in [What the cluster does for itself](README.md#what-the-cluster-does-for-itself), in the README.
+- **Some of it still shows up**, above all the polling of the other brokers (the `BLPOP` of the Redis one) and a few statements on SQLite. Before you drop a filter of your own, check the list in [What the cluster does for itself](https://github.com/tinuvi/opentelemetry-instrumentation-django-q2-full-of-juice/blob/0.4.0/README.md#what-the-cluster-does-for-itself), in the README.
 - **Some spans of yours are hidden along with it**, only in the processes of a cluster and only while no span is current:
   - a query that names `django_q_ormq`, `django_q_schedule` or `django_q_task`, such as one made by a hook;
   - what your code runs while the cluster opens a connection, such as a `connection_created` receiver;

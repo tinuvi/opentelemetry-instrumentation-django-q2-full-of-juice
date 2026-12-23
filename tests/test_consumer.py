@@ -189,9 +189,9 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertNotIn("django_q2.attempt", consumer.attributes)
 
     def test_pre_execute_ignores_non_positive_attempt(self):
-        # `attempt=0` should never reach us (the pusher always stamps >= 1), but the `_is_positive_int` guard turns a defensive accident
-        # into "attribute not stamped" — the safer side. Same shape as the
-        # `timeout` defenses.
+        # `attempt=0` should never reach us (the pusher always stamps >= 1), but
+        # the `_is_positive_int` guard turns a defensive accident into "attribute
+        # not stamped" — the safer side. Same shape as the `timeout` defenses.
         for bad in (0, -1, True, False, None, "1"):
             with self.subTest(bad=bad):
                 task = self._build_task(id=f"task-id-attempt-{bad}", attempt=bad)

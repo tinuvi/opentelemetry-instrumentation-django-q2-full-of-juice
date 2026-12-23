@@ -19,7 +19,7 @@ poetry add opentelemetry-instrumentation-django-q2-full-of-juice django-q2-full-
 
 Requires Python ≥ 3.12, Django ≥ 5.2.11, and django-q2-full-of-juice ≥ 0.5.0.
 
-The original [`django-q2`](https://github.com/django-q2/django-q2) is not supported: with it, or with an older django-q2-full-of-juice, `instrument()` logs a `DependencyConflict` error and instruments nothing. If you are moving from it, uninstall it **before** you install django-q2-full-of-juice. Both ship the same `django_q` package, and pip lets one overwrite the files of the other without a warning.
+The original [`django-q2`](https://github.com/django-q2/django-q2) is not supported: with it, or with an older django-q2-full-of-juice, `instrument()` logs an error and instruments nothing. If you are moving from it, uninstall it **before** you install django-q2-full-of-juice. Both ship the same `django_q` package, and pip lets one overwrite the files of the other without a warning.
 
 ## Quick start
 
@@ -140,7 +140,7 @@ Every emitted span carries OpenTelemetry messaging semantic-convention attribute
 | `django_q2.timeout` | positive int (seconds) | per-task budget the Sentinel will enforce. Producer side: only when caller passed `timeout=`. Consumer side: caller value if present, otherwise `Conf.TIMEOUT` from Q_CLUSTER. Absent when neither source has a positive value — `None`/`0` are never stamped. |
 | `django_q2.broker.type` | `"orm"` | the only broker django-q2-full-of-juice has. Span-side only — see "Metrics" notes for why it's not a histogram label. |
 | `django_q2.state` | `"success"` / `"error"` | consumer span only; absent in the sync-error branch where `task["success"]` is unset — mirror of Celery's `celery.state` |
-| `django_q2.attempt` | positive int | only when `task["attempt"]` is set — django-q2 stamps it on every delivery (`1` on the first, `N >= 2` on re-deliveries). Absent in sync mode, where nothing goes through the broker. Stamped on attempt 1 too so dashboards can express `attempt > 1` without disambiguating "no retries" from "never delivered". Not added to histogram labels (same cardinality argument as `django_q2.broker.type`). |
+| `django_q2.attempt` | positive int | only when `task["attempt"]` is set — django-q2 stamps it on every delivery: `1` plus the attempts it has saved for the task. A task that fails and is delivered again goes `1`, `2`, `3`…; after an attempt that saved no row (the worker died before reporting it, the task is `cached`) it is `1` again. Absent in sync mode, where nothing goes through the broker. Stamped on attempt 1 too so dashboards can express `attempt > 1` without disambiguating "no retries" from "never delivered". Not added to histogram labels (same cardinality argument as `django_q2.broker.type`). |
 
 Consumer spans get `Status(ERROR)` when `task["success"]` is `False`, with `str(exc)` of the outermost exception as `otel.status_description`, and one standard `exception` event per link in the `__cause__` / `__context__` chain. `raise B from A` lands two events (one each for `B` and `A`), each addressable by `exception.type` in dashboards. `add_note()` annotations are surfaced in `exception.stacktrace`. Backends like Jaeger, Tempo, and Grafana render these events as the span's error details.
 

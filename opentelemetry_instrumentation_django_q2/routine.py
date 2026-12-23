@@ -2,7 +2,7 @@
 Keep what a django-q2 cluster does for itself out of the traces.
 
 A cluster polls its queue, reports its status and looks for due schedules all the
-time, and keeps the books of every task it runs. With a database or a Redis
+time, and keeps the books of every task it runs. With a database or a cache
 instrumentation active, each of those statements is a trace of its own: a root
 CLIENT span that belongs to no task. Four methods are wrapped so that they run
 with instrumentation suppressed. Three things have to hold, and whatever isn't
@@ -31,7 +31,8 @@ from wrapt import wrap_function_wrapper
 # The whole uuid, since `Process-1` is what multiprocessing calls anyone's child.
 # If django-q2 ever renames them the routine shows up again, nothing else is hidden.
 _CLUSTER_PROCESS_NAME = re.compile(r"Process-[0-9a-f]{32}")
-_DJANGO_Q_TABLE = re.compile(r"\bdjango_q_(?:ormq|schedule|task)\b")
+# Upper case too: Oracle folds the names.
+_DJANGO_Q_TABLE = re.compile(r"\bdjango_q_(?:ormq|schedule|task)\b", re.IGNORECASE)
 
 
 def _is_routine() -> bool:

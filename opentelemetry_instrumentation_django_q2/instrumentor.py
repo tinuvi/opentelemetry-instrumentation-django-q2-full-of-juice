@@ -12,6 +12,7 @@ from typing import Any
 
 from opentelemetry import context as context_api
 from opentelemetry import trace
+from opentelemetry.instrumentation.dependencies import DependencyConflict
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import unwrap
 from opentelemetry.metrics import get_meter
@@ -183,6 +184,20 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
 
     def instrumentation_dependencies(self) -> Collection[str]:
         return _instruments
+
+    def _check_dependency_conflicts(self) -> DependencyConflict | None:
+        conflict = super()._check_dependency_conflicts()
+        if conflict is not None:
+            return conflict
+        # Installed over django-q2-full-of-juice, `django-q2` overwrites the files
+        # of the `django_q` package and leaves the metadata of both: the version
+        # is right, the code isn't. Without this, `_instrument` would raise, and
+        # from an `AppConfig.ready()` that keeps Django from starting.
+        from django_q import signals
+
+        if hasattr(signals, "post_enqueue") and hasattr(signals, "post_chain_progress"):
+            return None
+        return DependencyConflict(_instruments[0], "a django_q package overwritten by django-q2")
 
     def _instrument(self, **kwargs) -> None:
         from django_q.signals import (
@@ -659,10 +674,11 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         chain = task.get("chain")
         if isinstance(chain, list):
             span.set_attribute("django_q2.chain_length", len(chain))
-        # `task["attempt"]` is stamped by the pusher on every dequeue: 1 on
-        # first delivery, 2..N on re-deliveries (the broker re-pops when the
-        # worker didn't ack before `Conf.RETRY` elapsed). Absent in sync mode,
-        # which doesn't go through the pusher.
+        # `task["attempt"]` is stamped by the pusher on every dequeue: 1 plus the
+        # attempts saved in the task's row. So a re-delivery (the broker re-pops
+        # when the worker didn't ack before `Conf.RETRY` elapsed) is 2..N, except
+        # after an attempt that saved no row, when it is 1 again. Absent in sync
+        # mode, which doesn't go through the pusher.
         #
         # Stamped on first delivery too: gating on `>1` would make "field
         # absent" ambiguous (no retries vs never delivered by the broker). We

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 
+import django_q.signals
 import django_q.tasks
+from django.dispatch import Signal
 from django.test import TestCase
 from django_q.signals import (
     post_execute_in_worker,
@@ -127,6 +129,34 @@ class UninstrumentTests(TestBase, TestCase):
         post_execute_in_worker.send(sender="django_q", func=None, task=task)
 
         self.assertEqual(self.memory_exporter.get_finished_spans(), ())
+
+    def test_uninstrument_leaves_no_receiver_behind(self):
+        def receivers() -> dict[str, list]:
+            return {
+                name: list(signal.receivers)
+                for name, signal in vars(django_q.signals).items()
+                if isinstance(signal, Signal)
+            }
+
+        before = receivers()
+        instrumentor = DjangoQ2Instrumentor()
+        instrumentor.instrument(tracer_provider=self.tracer_provider)
+        during = receivers()
+        instrumentor.uninstrument()
+
+        self.assertEqual(
+            {name for name in before if during[name] != before[name]},
+            {
+                "pre_enqueue",
+                "post_enqueue",
+                "pre_execute",
+                "post_execute_in_worker",
+                "post_spawn",
+                "pre_chain_progress",
+                "post_chain_progress",
+            },
+        )
+        self.assertEqual(receivers(), before)
 
     def test_uninstrument_clears_task_context_store(self):
         instrumentor = DjangoQ2Instrumentor()

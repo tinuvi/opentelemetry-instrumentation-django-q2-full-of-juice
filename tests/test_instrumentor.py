@@ -2,6 +2,7 @@ from importlib.metadata import requires
 from importlib.metadata import version as _pkg_version
 from unittest import mock
 
+import django_q.signals
 import django_q.tasks
 from django.test import TestCase
 from django_q.conf import Conf
@@ -104,6 +105,26 @@ class DependencyCheckTests(TestCase):
                     instrumentor.instrument()
 
                 self.assertIn("django-q2-full-of-juice >= 0.5.0", logs.output[0])
+                self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
+                self.assertIs(django_q.tasks.async_task, original_async_task)
+
+    def test_files_overwritten_by_django_q2_are_a_conflict_too(self):
+        # Both distributions installed: the metadata of the right one is there,
+        # the signals aren't.
+        original_async_task = django_q.tasks.async_task
+        for name in ("post_enqueue", "post_chain_progress"):
+            with self.subTest(missing=name):
+                instrumentor = DjangoQ2Instrumentor()
+                self.addCleanup(instrumentor.uninstrument)
+
+                with (
+                    mock.patch.object(django_q.signals, name),
+                    self.assertLogs("opentelemetry.instrumentation.instrumentor", level="ERROR") as logs,
+                ):
+                    delattr(django_q.signals, name)
+                    instrumentor.instrument()
+
+                self.assertIn("overwritten by django-q2", logs.output[0])
                 self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
                 self.assertIs(django_q.tasks.async_task, original_async_task)
 

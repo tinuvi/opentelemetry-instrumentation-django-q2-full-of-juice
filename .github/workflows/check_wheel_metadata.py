@@ -14,8 +14,9 @@ Checks:
     - django, opentelemetry-api, opentelemetry-instrumentation,
       opentelemetry-semantic-conventions and wrapt each appear as an
       unconditional Requires-Dist (no `extra ==` marker).
-    - django-q2-full-of-juice doesn't appear unconditionally (it must only ride
-      the instruments extra, never the runtime deps).
+    - no distribution of the `django_q` package appears unconditionally:
+      django-q2-full-of-juice must only ride the instruments extra, and django-q2
+      would overwrite its files.
     - django-q2-full-of-juice appears gated by `extra == "instruments"`, and
       Provides-Extra: instruments is present.
 
@@ -36,6 +37,7 @@ REQUIRED_UNCONDITIONAL = (
 )
 INSTRUMENTS_EXTRA = "instruments"
 INSTRUMENTED_LIBRARY = "django-q2-full-of-juice"
+DJANGO_Q_DISTRIBUTIONS = (INSTRUMENTED_LIBRARY, "django-q2")
 
 _NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _EXTRA_RE = re.compile(r"""extra\s*==\s*['"]([^'"]+)['"]""")
@@ -94,11 +96,12 @@ def check(wheel_path):
         if name not in unconditional:
             errors.append(f"missing unconditional Requires-Dist for '{name}'")
 
-    if INSTRUMENTED_LIBRARY in unconditional:
-        errors.append(
-            f"'{INSTRUMENTED_LIBRARY}' appears as an UNCONDITIONAL Requires-Dist — it must "
-            f"only ride the '{INSTRUMENTS_EXTRA}' extra (issue #3)"
-        )
+    for name in DJANGO_Q_DISTRIBUTIONS:
+        if name in unconditional:
+            errors.append(
+                f"'{name}' appears as an UNCONDITIONAL Requires-Dist — the runtime dependencies "
+                f"must not bring in the `django_q` package (issue #3)"
+            )
     if INSTRUMENTS_EXTRA not in extra_gated.get(INSTRUMENTED_LIBRARY, set()):
         errors.append(
             f"'{INSTRUMENTED_LIBRARY}' is missing the `extra == \"{INSTRUMENTS_EXTRA}\"` Requires-Dist marker"
