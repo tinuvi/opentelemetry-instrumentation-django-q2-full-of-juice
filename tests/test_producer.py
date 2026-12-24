@@ -165,6 +165,15 @@ class ProducerSpanLifecycleTests(TestBase, TestCase):
 
         self.assertNotIn("_otel_timeout", captured)
 
+    def test_task_with_no_timeout_has_none_on_its_spans(self):
+        # `-1` is no timeout: the one of the cluster (60 here) doesn't apply either.
+        async_task("tests.fixtures.noop", sync=True, timeout=-1)
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual({span.kind for span in spans}, {trace.SpanKind.PRODUCER, trace.SpanKind.CONSUMER})
+        for span in spans:
+            self.assertNotIn("django_q2.timeout", span.attributes)
+
     def test_carrier_traceparent_matches_emitted_producer_span(self):
         captured: dict = {}
 

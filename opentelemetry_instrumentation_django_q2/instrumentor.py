@@ -64,6 +64,8 @@ _BROKER_TYPE = "orm"
 # pre_enqueue time — it survives the pickle/unpickle round-trip through the
 # broker and lets the consumer span report the same value the producer span did.
 _TIMEOUT_STASH_KEY = "_otel_timeout"
+# What django-q2 takes for "this task has no timeout", whatever the cluster's is.
+_NO_TIMEOUT = -1
 
 
 @dataclass(eq=False, slots=True)
@@ -758,9 +760,8 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # is present. Stamp only if positive: the default Conf.TIMEOUT is `None`
         # (no enforcement), and `None`/`0` on the span would mislead
         # "duration ≥ timeout" alerting queries.
-        live_timeout = task.get("timeout") if _is_positive_int(task.get("timeout")) else None
-        stashed_timeout = task.get(_TIMEOUT_STASH_KEY) if _is_positive_int(task.get(_TIMEOUT_STASH_KEY)) else None
-        if live_timeout is None and stashed_timeout is None and span.is_recording():
+        timeouts_of_the_task = (task.get("timeout"), task.get(_TIMEOUT_STASH_KEY))
+        if not any(map(_overrides_timeout, timeouts_of_the_task)) and span.is_recording():
             fallback_timeout = _read_configured_timeout()
             if fallback_timeout is not None:
                 span.set_attribute("django_q2.timeout", fallback_timeout)
@@ -973,9 +974,14 @@ def _is_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _overrides_timeout(value: Any) -> bool:
+    """Whether a task with this `timeout` leaves the one of the cluster aside."""
+    return _is_positive_int(value) or value == _NO_TIMEOUT
+
+
 def _stash_timeout(task: dict) -> None:
     """
-    Copy a positive `task["timeout"]` into the private `_otel_timeout` slot.
+    Copy a `task["timeout"]` that overrides the cluster's into the private `_otel_timeout` slot.
 
     django-q2's worker pops `task["timeout"]` before firing `pre_execute` (it
     uses the value as the Sentinel's per-task kill budget), so without this
@@ -983,7 +989,7 @@ def _stash_timeout(task: dict) -> None:
     The stash key survives the pickle/unpickle round-trip through the broker.
     """
     timeout_value = task.get("timeout")
-    if _is_positive_int(timeout_value):
+    if _overrides_timeout(timeout_value):
         task[_TIMEOUT_STASH_KEY] = timeout_value
 
 
