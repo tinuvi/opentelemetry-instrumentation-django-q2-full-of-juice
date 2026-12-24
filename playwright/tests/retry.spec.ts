@@ -4,13 +4,13 @@ import { unique } from '../helpers/data';
 import {
   enqueueTask,
   fetchTraceWhenReady,
+  parentOf,
+  spanByOperation,
   spansByOperation,
   tag,
 } from '../helpers/jaeger';
 
-// What this proves end-to-end on `django-q2-full-of-juice`
-// =========================================================
-// The juice fork's pusher stamps `task["attempt"]` (1 on first delivery,
+// The pusher stamps `task["attempt"]` (1 on first delivery,
 // N >= 2 on re-deliveries) before `pre_execute` fires. The instrumentor
 // reads that key in `_apply_task_attributes` and stamps `django_q2.attempt`
 // on the consumer span. Operators can then filter retries on
@@ -21,27 +21,21 @@ import {
 // The monitor only calls `broker.acknowledge` if `task["success"]` OR
 // `task.get("ack_failure", False)` — so default-False on failure means the
 // broker doesn't ack, the lock expires, and the same task is re-popped after
-// `Q_CLUSTER["retry"]` seconds. The juice service is configured with
-// retry=5 and max_attempts=2 (see docker-compose.yml) so the test wraps
+// `Q_CLUSTER["retry"]` seconds. The sample is configured with
+// retry=5 and max_attempts=2 (see its settings.py) so the test wraps
 // quickly and the monitor force-acks once `attempt_count >= MAX_ATTEMPTS`.
 //
-// Both deliveries land on the SAME trace because `_on_post_execute_in_worker`
-// re-injects `task["otel_carrier"]` with the previous CONSUMER's traceparent
-// before the broker re-pops — the next delivery's CONSUMER parents under
-// the prior CONSUMER. That's the same continuity mechanism that powers
-// async_chain across links.
-//
-// Upstream `django-q2` doesn't stamp `task["attempt"]` — the existing
-// upstream specs (no `django_q2.attempt` assertion anywhere) implicitly
-// pin "field absent on upstream", which is the cleanest signal we can give.
+// Both deliveries land on the SAME trace because the carrier is part of the
+// queue row, which the broker re-pops as it was enqueued: each delivery's
+// CONSUMER is a child of the one PRODUCER.
 
-test.describe('juice fork — task["attempt"] surfaces on consumer spans across re-deliveries', () => {
+test.describe('task["attempt"] surfaces on consumer spans across re-deliveries', () => {
   // Long timeout: the broker pops at retry-interval boundaries (5s), so
   // attempt 2 lands ~5-10s after attempt 1. Add buffer for Jaeger ingest.
   test.setTimeout(60_000);
 
   test('re-delivered failing task lands two consumer spans with attempt=1 and attempt=2', async ({ request }) => {
-    const trigger = unique('e2e-juice-retry');
+    const trigger = unique('e2e-retry');
 
     const enqueue = await enqueueTask(request, {
       task: 'retry_boom',
@@ -70,6 +64,10 @@ test.describe('juice fork — task["attempt"] surfaces on consumer spans across 
     // process, so spanID order isn't deterministic.
     consumers.sort((a, b) => a.startTime - b.startTime);
     const [first, second] = consumers;
+
+    const producer = spanByOperation(trace, 'async_task/tasks_app.tasks.retry_boom');
+    expect(parentOf(first)).toBe(producer.spanID);
+    expect(parentOf(second)).toBe(producer.spanID);
 
     expect(tag(first, 'django_q2.attempt')).toBe(1);
     expect(tag(second, 'django_q2.attempt')).toBe(2);

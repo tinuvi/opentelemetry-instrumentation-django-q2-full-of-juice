@@ -7,7 +7,7 @@ driven through `../sample-project/` against a real Jaeger instance.
 
 The unit suite at `../tests/` mocks signals into a Python in-memory exporter. These
 tests close the loop end-to-end: they enqueue real tasks through HTTP, let
-`django-q2`'s forked worker process them, and then query Jaeger's HTTP API to assert
+django-q2's forked worker process them, and then query Jaeger's HTTP API to assert
 the parent-child shape and attributes of the emitted spans.
 
 ## Prerequisites
@@ -28,7 +28,7 @@ cd ../playwright
 npm install
 npm run install-browsers
 
-# 3. Run the upstream-stack tests
+# 3. Run the tests
 npm test
 ```
 
@@ -39,37 +39,6 @@ cd ../sample-project
 docker compose down --volumes
 ```
 
-### Juice-fork variant
-
-The instrumentor opportunistically connects to the extra signals
-`django-q2-full-of-juice` adds (`post_enqueue`, `pre_chain_progress` /
-`post_chain_progress`). A dedicated Playwright project — `juice` — exercises
-what those signals enable (publish timing for every caller, cross-link chain
-continuity, attempt tracking, exception pass-through) against a separate
-sample stack built on the fork.
-
-```bash
-# 1. Bring up upstream + juice stacks together (Jaeger + collector are shared)
-cd ../sample-project
-docker compose --profile juice up --build -d
-
-# 2. Run only the juice specs
-cd ../playwright
-JUICE_SAMPLE_PROJECT_URL=http://localhost:8001 npm run test:juice
-
-# Or both projects in one run (upstream + juice):
-SAMPLE_PROJECT_URL=http://localhost:8000 \
-JUICE_SAMPLE_PROJECT_URL=http://localhost:8001 \
-  npm run test:all
-```
-
-`docker compose --profile juice up` brings up the existing `web` / `worker`
-plus a `juice-web` (port 8001) and `juice-worker` built from
-`sample-project/Dockerfile.juice`, both writing into the same Jaeger under
-service names `juice-web` / `juice-worker`. Without the `--profile juice` flag
-only the upstream services come up — keeping `docker compose up` zero-cost
-for contributors who only run the default suite.
-
 ## Layout
 
 ```
@@ -77,28 +46,23 @@ playwright/
 ├── helpers/
 │   ├── data.ts        # unique(prefix) — per-test correlation id used as trigger_span
 │   ├── jaeger.ts      # Jaeger query API client + tree helpers + enqueue/enqueueChain/enqueueIter
-│   ├── prometheus.ts  # OTel collector scrape helpers (parser + polling fetch)
-│   └── routine.ts     # expectQuietCluster — which queries of a worker have a span
-├── tests/                              # `chromium` project — runs against the upstream `django-q2` stack
+│   └── prometheus.ts  # OTel collector scrape helpers (parser + polling fetch)
+├── tests/
 │   ├── producer-consumer.spec.ts   # single task: HTTP → PRODUCER → CONSUMER, group, worker identifier
 │   ├── cascading.spec.ts           # linear cascade, fan-out, mid-cascade failure isolation, non-HTTP root
 │   ├── durations.spec.ts           # real broker-publish + consumer-side wall time
 │   ├── error-handling.spec.ts      # failing task → consumer span ERROR status + exception event
 │   ├── attributes.spec.ts          # django_q2.* attribute pack (hook, ack_failure, cached, task.name, ...)
 │   ├── state.spec.ts               # django_q2.state on consumer (success / error / cascade)
-│   ├── chain.spec.ts               # async_chain → decreasing django_q2.chain_length per layer (upstream caveat: links 2..N land in fresh traces)
+│   ├── chain.spec.ts               # async_chain → every link on one trace, decreasing django_q2.chain_length
 │   ├── iter.spec.ts                # async_iter → django_q2.iter_count on the umbrella task
 │   ├── baggage.spec.ts             # OTel baggage at HTTP edge survives the carrier round-trip
-│   ├── early-import.spec.ts        # async_task imported before instrument() → upstream fallback: PRODUCER ends before the broker call
+│   ├── early-import.spec.ts        # async_task imported before instrument() → PRODUCER brackets the broker call + publish histogram
+│   ├── exception-passthrough.spec.ts # exc_info on post_execute_in_worker → one exception event per cause link
+│   ├── retry.spec.ts               # task["attempt"] → django_q2.attempt across re-deliveries
 │   ├── cluster-routine.spec.ts     # the cluster's own queries have no span; those of a task do
 │   └── metrics.spec.ts             # django_q2.task.duration + django_q2.publish.duration histograms
-├── tests-juice/                        # `juice` project — runs against the `django-q2-full-of-juice` stack
-│   ├── cluster-routine.spec.ts     # the same check of the cluster's own queries, on the juice worker
-│   ├── chain-continuity.spec.ts    # async_chain cross-link continuity on one trace (juice-fork-only feature)
-│   ├── early-import.spec.ts        # async_task imported before instrument() → PRODUCER brackets the broker call + publish histogram (pre_enqueue / post_enqueue pair)
-│   ├── exception-passthrough.spec.ts # exc_info on post_execute_in_worker → one exception event per cause link
-│   └── retry.spec.ts               # task["attempt"] → django_q2.attempt across re-deliveries
-├── playwright.config.ts            # baseURL: $SAMPLE_PROJECT_URL (chromium) / $JUICE_SAMPLE_PROJECT_URL (juice)
+├── playwright.config.ts            # baseURL: $SAMPLE_PROJECT_URL
 ├── tsconfig.json
 └── package.json
 ```
@@ -143,10 +107,9 @@ it. Within a run, test order does not matter: tests find their trace by `trace_i
 
 | Env var                     | Default                  | Meaning                                  |
 |-----------------------------|--------------------------|------------------------------------------|
-| `SAMPLE_PROJECT_URL`        | `http://localhost:8000`  | Where the upstream sample's web service is reachable (used by the `chromium` project). |
-| `JUICE_SAMPLE_PROJECT_URL`  | `http://localhost:8001`  | Where the juice-fork sample's web service is reachable (used by the `juice` project). |
-| `JAEGER_URL`                | `http://localhost:16686` | Where Jaeger's UI + Query API is reachable. Shared by both stacks. |
-| `COLLECTOR_PROMETHEUS_URL`  | `http://localhost:8889`  | Where the OTel collector exposes Prometheus-format metrics (used by `metrics.spec.ts` and the juice `early-import.spec.ts`). |
+| `SAMPLE_PROJECT_URL`        | `http://localhost:8000`  | Where the sample's web service is reachable. |
+| `JAEGER_URL`                | `http://localhost:16686` | Where Jaeger's UI + Query API is reachable. |
+| `COLLECTOR_PROMETHEUS_URL`  | `http://localhost:8889`  | Where the OTel collector exposes Prometheus-format metrics (used by `metrics.spec.ts` and `early-import.spec.ts`). |
 | `CI`                        | unset                    | Switches reporters to `html` + `github`, enables retries, forbids `test.only`. |
 
 ## CI

@@ -1,18 +1,24 @@
+import sys
+from importlib.metadata import requires
 from importlib.metadata import version as _pkg_version
+from types import ModuleType
 from unittest import mock
 
+import django_q.signals
 import django_q.tasks
 from django.test import TestCase
 from django_q.conf import Conf
 from opentelemetry import trace
 from opentelemetry.test.test_base import TestBase
+from opentelemetry.util._importlib_metadata import PackageNotFoundError
+from packaging.requirements import Requirement
 
 from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor, __version__
 from opentelemetry_instrumentation_django_q2.instrumentor import (
     _SCHEMA_URL,
     _read_configured_timeout,
-    _resolve_broker_type,
 )
+from opentelemetry_instrumentation_django_q2.package import _instruments
 
 
 class VersionTests(TestCase):
@@ -45,137 +51,114 @@ class DjangoQ2InstrumentorTests(TestCase):
 
 class DependencyCheckTests(TestCase):
     """
-    Pins the any-of dependency check that supports the juice fork.
+    `django-q2-full-of-juice` is the one distribution that is instrumented.
 
-    `BaseInstrumentor`'s default `_check_dependency_conflicts` only accepts an
-    all-of list. The two distributions `django-q2` (upstream) and
-    `django-q2-full-of-juice` (fork) ship the same `django_q` import package
-    under different names — only one is ever installed. Without an any-of
-    override, installing the fork would make `instrument()` silently no-op
-    (DependencyConflict short-circuits before `_instrument()` runs).
+    `django-q2` ships the same `django_q` import package, without the signals the
+    instrumentor connects to: with it, `instrument()` has to report the conflict
+    and leave everything alone, not raise.
     """
 
-    def test_dep_check_passes_with_upstream_django_q2_installed(self):
-        # testapp's container has upstream `django-q2 1.10.0`. The any-of
-        # check must accept this and return no conflict.
-        instrumentor = DjangoQ2Instrumentor()
-        self.assertIsNone(instrumentor._check_dependency_conflicts())
-
-    def test_dep_check_passes_when_only_fork_is_installed(self):
-        # Simulate the fork-only install: upstream `django-q2` distribution is
-        # gone, `django-q2-full-of-juice` matches the version spec. Mocking the
-        # metadata reader is the safest way to avoid touching the live env.
-        from opentelemetry.util._importlib_metadata import PackageNotFoundError
+    def _with_installed(self, **versions: str):
+        """Stand in for the metadata of the installed distributions, given as name_with_underscores="version"."""
+        installed = {name.replace("_", "-"): version for name, version in versions.items()}
 
         def fake_version(name: str) -> str:
-            if name == "django-q2":
+            if name not in installed:
                 raise PackageNotFoundError(name)
-            if name == "django-q2-full-of-juice":
-                return "0.1.0"
-            raise PackageNotFoundError(name)
+            return installed[name]
 
-        with mock.patch(
-            "opentelemetry.instrumentation.dependencies.version",
-            side_effect=fake_version,
-        ):
-            instrumentor = DjangoQ2Instrumentor()
-            self.assertIsNone(instrumentor._check_dependency_conflicts())
+        return mock.patch("opentelemetry.instrumentation.dependencies.version", side_effect=fake_version)
 
-    def test_dep_check_reports_conflict_when_neither_distribution_is_installed(self):
-        # Pure smoke: no django-q2 at all surfaces a conflict (auto-instrumentation
-        # will then refuse to call _instrument). Reused contract: the conflict's
-        # required_any must list BOTH options so an operator can see the choice.
-        from opentelemetry.util._importlib_metadata import PackageNotFoundError
+    def test_fork_that_is_installed_is_accepted(self):
+        self.assertIsNone(DjangoQ2Instrumentor()._check_dependency_conflicts())
 
-        def fake_version(name: str) -> str:
-            raise PackageNotFoundError(name)
+    def test_oldest_supported_release_is_accepted(self):
+        with self._with_installed(django_q2_full_of_juice="0.5.0"):
+            self.assertIsNone(DjangoQ2Instrumentor()._check_dependency_conflicts())
 
-        with mock.patch(
-            "opentelemetry.instrumentation.dependencies.version",
-            side_effect=fake_version,
-        ):
-            instrumentor = DjangoQ2Instrumentor()
-            conflict = instrumentor._check_dependency_conflicts()
-            self.assertIsNotNone(conflict)
-            # Both distributions should appear in `required_any` so the user
-            # knows either upstream or the fork would resolve the conflict.
-            self.assertIn("django-q2 >= 1.10.0", list(conflict.required_any))
-            self.assertIn("django-q2-full-of-juice >= 0.1.0", list(conflict.required_any))
+    def test_the_instruments_extra_asks_for_the_same_release(self):
+        # What `opentelemetry-instrument` reads, from the metadata of this package.
+        extra = [
+            requirement
+            for requirement in map(Requirement, requires("opentelemetry-instrumentation-django-q2-full-of-juice") or [])
+            if requirement.marker and "extra" in str(requirement.marker)
+        ]
+        self.assertEqual(
+            [(requirement.name, requirement.specifier) for requirement in extra],
+            [(requirement.name, requirement.specifier) for requirement in map(Requirement, _instruments)],
+        )
 
-    def test_instrument_caches_resolved_broker_type(self):
-        # _broker_type is computed once at _instrument() time so every span pays
-        # zero Conf-read cost. Verify the cache lands and clears on uninstrument.
-        instrumentor = DjangoQ2Instrumentor()
-        self.assertIsNone(instrumentor._broker_type)
+    def test_anything_else_is_a_conflict_and_nothing_is_instrumented(self):
+        original_async_task = django_q.tasks.async_task
+        cases: dict[str, dict[str, str]] = {
+            "only django-q2": {"django_q2": "1.10.0"},
+            "an older fork": {"django_q2_full_of_juice": "0.4.0"},
+            "neither": {},
+        }
+        for case, installed in cases.items():
+            with self.subTest(case):
+                instrumentor = DjangoQ2Instrumentor()
+                self.addCleanup(instrumentor.uninstrument)
 
-        instrumentor.instrument()
-        try:
-            # testapp's settings declare `"orm": "default"` ⇒ resolver picks "orm".
-            self.assertEqual(instrumentor._broker_type, "orm")
-        finally:
-            instrumentor.uninstrument()
+                with (
+                    self._with_installed(**installed),
+                    self.assertLogs("opentelemetry.instrumentation.instrumentor", level="ERROR") as logs,
+                ):
+                    instrumentor.instrument()
 
-        self.assertIsNone(instrumentor._broker_type)
+                self.assertIn("django-q2-full-of-juice >= 0.5.0", logs.output[0])
+                self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
+                self.assertIs(django_q.tasks.async_task, original_async_task)
 
+    def test_files_that_django_q2_overwrote_or_removed_are_a_conflict_too(self):
+        # The metadata of django-q2-full-of-juice is there, its signals aren't.
+        original_async_task = django_q.tasks.async_task
+        without_post_enqueue = ModuleType("django_q.signals")
+        without_post_enqueue.post_chain_progress = django_q.signals.post_chain_progress
+        without_post_chain_progress = ModuleType("django_q.signals")
+        without_post_chain_progress.post_enqueue = django_q.signals.post_enqueue
+        without_package = ModuleType("django_q.signals")
+        without_package.__getattr__ = mock.Mock(side_effect=ModuleNotFoundError("No module", name="django_q"))
+        cases = {
+            "overwritten, no post_enqueue": without_post_enqueue,
+            "overwritten, no post_chain_progress": without_post_chain_progress,
+            "removed, the directory is still there": None,
+            "removed, directory included": without_package,
+        }
+        for case, module in cases.items():
+            with self.subTest(case):
+                instrumentor = DjangoQ2Instrumentor()
+                self.addCleanup(instrumentor.uninstrument)
 
-class ResolveBrokerTypeTests(TestCase):
-    """Unit tests for the broker.type resolver — mirrors django-q2's get_broker order."""
+                with (
+                    mock.patch.dict(sys.modules, {"django_q.signals": module}),
+                    self.assertLogs("opentelemetry.instrumentation.instrumentor", level="ERROR") as logs,
+                ):
+                    instrumentor.instrument()
 
-    def test_returns_orm_for_default_testapp_settings(self):
-        # The testapp Q_CLUSTER configures `"orm": "default"`, which is the default
-        # case for any Django-only deployment (no Redis / Mongo / cloud broker).
-        self.assertEqual(_resolve_broker_type(), "orm")
+                self.assertIn("django-q2-full-of-juice >= 0.5.0", logs.output[0])
+                self.assertIn("overwritten or removed by django-q2", logs.output[0])
+                self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
+                self.assertIs(django_q.tasks.async_task, original_async_task)
 
-    def test_broker_class_takes_highest_precedence(self):
-        # A custom BROKER_CLASS dotted path overrides every other broker hint, so
-        # users running a bespoke backend can identify it precisely on every span.
-        with (
-            mock.patch.object(Conf, "BROKER_CLASS", "myapp.brokers.CustomBroker", create=True),
-            mock.patch.object(Conf, "ORM", "default"),
-        ):
-            self.assertEqual(_resolve_broker_type(), "myapp.brokers.CustomBroker")
+    def test_import_error_that_is_not_about_django_q_is_raised(self):
+        # Such as a typo in DJANGO_SETTINGS_MODULE, or a settings file that
+        # imports a package that isn't installed. Not a conflict with django-q2.
+        for error in (ModuleNotFoundError("No module named 'missing'", name="missing"), ImportError("no name")):
+            with self.subTest(error=error):
+                module = ModuleType("django_q.signals")
+                module.__getattr__ = mock.Mock(side_effect=error)
+                instrumentor = DjangoQ2Instrumentor()
+                self.addCleanup(instrumentor.uninstrument)
 
-    def test_iron_mq_wins_over_lower_priority_brokers(self):
-        with (
-            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
-            mock.patch.object(Conf, "IRON_MQ", {"token": "x"}, create=True),
-            mock.patch.object(Conf, "ORM", "default"),
-        ):
-            self.assertEqual(_resolve_broker_type(), "iron_mq")
+                with (
+                    mock.patch.dict(sys.modules, {"django_q.signals": module}),
+                    self.assertRaises(ImportError) as raised,
+                ):
+                    instrumentor.instrument()
 
-    def test_sqs_resolves_only_when_config_is_a_dict(self):
-        # django-q2 itself checks `isinstance(Conf.SQS, dict)` — we mirror that so a
-        # truthy-but-not-dict value (e.g. someone setting `sqs=True`) doesn't slip
-        # past the orm/redis fallback later in the chain.
-        with (
-            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
-            mock.patch.object(Conf, "IRON_MQ", None, create=True),
-            mock.patch.object(Conf, "SQS", {"aws_access_key_id": "x"}, create=True),
-            mock.patch.object(Conf, "ORM", "default"),
-        ):
-            self.assertEqual(_resolve_broker_type(), "sqs")
-
-    def test_mongo_resolves_only_when_other_brokers_are_unset(self):
-        with (
-            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
-            mock.patch.object(Conf, "IRON_MQ", None, create=True),
-            mock.patch.object(Conf, "SQS", None, create=True),
-            mock.patch.object(Conf, "ORM", None),
-            mock.patch.object(Conf, "MONGO", "mongodb://localhost", create=True),
-        ):
-            self.assertEqual(_resolve_broker_type(), "mongo")
-
-    def test_redis_is_the_default_fallback(self):
-        # If no broker hint is present at all, django-q2 picks redis. We mirror that
-        # so the attribute is always populated for any reachable code path.
-        with (
-            mock.patch.object(Conf, "BROKER_CLASS", None, create=True),
-            mock.patch.object(Conf, "IRON_MQ", None, create=True),
-            mock.patch.object(Conf, "SQS", None, create=True),
-            mock.patch.object(Conf, "ORM", None),
-            mock.patch.object(Conf, "MONGO", None, create=True),
-        ):
-            self.assertEqual(_resolve_broker_type(), "redis")
+                self.assertIs(raised.exception, error)
+                self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
 
 
 class SchemaURLTests(TestBase, TestCase):
@@ -198,6 +181,7 @@ class SchemaURLTests(TestBase, TestCase):
         spans = self.memory_exporter.get_finished_spans()
         producer = next(s for s in spans if s.kind == trace.SpanKind.PRODUCER)
         consumer = next(s for s in spans if s.kind == trace.SpanKind.CONSUMER)
+        self.assertEqual(producer.instrumentation_scope.version, __version__)
         self.assertEqual(producer.instrumentation_scope.schema_url, _SCHEMA_URL)
         self.assertEqual(consumer.instrumentation_scope.schema_url, _SCHEMA_URL)
         # The constant itself must be a real opentelemetry.io schema URL; this

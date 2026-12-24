@@ -62,14 +62,14 @@ test.describe('span durations reflect real work', () => {
     }
 
     // The cascade producers are recorded by the worker (they're spawned from
-    // inside a running task). Confirm that's still the case with the wrap.
+    // inside a running task).
     const pc2 = spanByOperation(trace, 'async_task/tasks_app.tasks.slow_cascade_two');
     const pleaf = spanByOperation(trace, 'async_task/tasks_app.tasks.slow_noop');
     expect(serviceOf(trace, pc2)).toBe('sample-worker');
     expect(serviceOf(trace, pleaf)).toBe('sample-worker');
 
-    // Inner-layer producers must report >0 duration too — proves the wrap stayed
-    // installed across the worker fork and the in-task async_task call.
+    // Inner-layer producers must report >0 duration too — proves the publish is
+    // timed across the worker fork and the in-task async_task call.
     expect(pc2.duration).toBeGreaterThan(100);
     expect(pleaf.duration).toBeGreaterThan(100);
 

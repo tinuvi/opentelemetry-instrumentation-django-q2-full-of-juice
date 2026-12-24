@@ -127,11 +127,11 @@ def enqueue_detached(request: HttpRequest) -> JsonResponse:
     ambient span — django-q2 schedulers, management commands, cron-triggered
     backfills, or one worker enqueuing follow-up work after its own task has
     ended. The endpoint detaches the request's context, calls async_task, then
-    restores it: the producer wrap opens its span with no parent, making it a
-    valid trace root.
+    restores it: the PRODUCER span opens with no parent, making it a valid
+    trace root.
 
     Returns `task_id` only. The trace_id is unknown to this endpoint by design
-    (we deliberately don't peek inside the wrap's contextvar) — Playwright
+    (we deliberately don't peek inside the instrumentor) — Playwright
     looks the trace up by `messaging.message.id = task_id` via Jaeger's tag
     search, the same way an operator would correlate from an enqueued task.
     """
@@ -147,7 +147,7 @@ def enqueue_detached(request: HttpRequest) -> JsonResponse:
     args = body.get("args", [])
     kwargs = body.get("kwargs", {})
 
-    # Detach to a fresh empty context so the producer wrap sees no parent span.
+    # Detach to a fresh empty context so the PRODUCER span finds no parent.
     # `attach(Context())` does NOT replay any active span — that's the whole
     # point: we want the producer to be a trace root, exactly as it would be
     # under a scheduler thread or `manage.py` invocation.
@@ -169,10 +169,8 @@ def enqueue_early_import(request: HttpRequest) -> JsonResponse:
     Every other endpoint calls the `async_task` this module imported, which is
     the instrumentor's wrapper (Django loads the URLconf after
     `AppConfig.ready()`). This one calls the name `tasks_app.models` bound
-    while Django was still loading apps — the provider's own function. What the
-    PRODUCER span looks like then depends on the provider: with a
-    `post_enqueue` signal it brackets the publish like any other; without one
-    it is the near-zero-duration fallback.
+    while Django was still loading apps — django-q2's own function. The PRODUCER
+    span has to bracket the publish like any other.
 
     A `broker-insert` span is opened while the queue row is saved, so the
     trace shows whether the PRODUCER span was current during the publish.

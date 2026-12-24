@@ -146,12 +146,9 @@ test.describe('django_q2.* attribute pack', () => {
   });
 });
 
-// `django_q2.broker.type` is resolved once at `_instrument()` time from
-// django-q2's broker-selection precedence (Conf.BROKER_CLASS → IRON_MQ → SQS →
-// ORM → MONGO → redis default) and stamped on every span. The sample-project
-// configures `"orm": "default"`, so the expected value is "orm" across the
-// suite. Deliberately NOT a metric label — see the instrumentor comments for
-// the rationale (single-broker fleets would carry a constant column).
+// The ORM broker is the only one django-q2 has: `django_q2.broker.type` is "orm"
+// on every span. Deliberately NOT a metric label, where it would be a constant
+// column.
 test.describe('django_q2.broker.type — broker backend identification', () => {
   test('orm backend appears on both PRODUCER and CONSUMER for a single task', async ({ request }) => {
     const trigger = unique('e2e-broker-type-single');
@@ -173,8 +170,8 @@ test.describe('django_q2.broker.type — broker backend identification', () => {
   test('broker.type appears on every span across a 3-level cascade', async ({ request }) => {
     // Confirms the attribute is stamped on cascade-spawned producers (which run
     // in the worker process), not only on the web-side producer. A regression
-    // here would mean dashboards splitting `task.duration` by broker would
-    // silently miss cascaded tasks.
+    // here would mean dashboards that filter by broker would silently miss
+    // cascaded tasks.
     const trigger = unique('e2e-broker-type-cascade');
 
     const enqueue = await enqueueTask(request, {
@@ -219,24 +216,26 @@ test.describe('django_q2.broker.type — broker backend identification', () => {
     }
   });
 
-  test('broker.type appears on the first chain step', async ({ request }) => {
-    // chain.spec.ts already documents that only the first link sits under the
-    // HTTP root; subsequent links land in fresh traces. We only assert the
-    // first link here — by parity with how chain_length is tested.
+  test('broker.type appears on every span of a chain', async ({ request }) => {
+    // The second link's producer runs in the monitor process.
     const trigger = unique('e2e-broker-type-chain');
     const chain: ChainEntry[] = [
       { task: 'noop', args: ['link-a'] },
       { task: 'noop', args: ['link-b'] },
     ];
 
+    // HTTP root + (producer + consumer) × 2 = 5 spans.
     const enqueue = await enqueueChain(request, { trigger_span: trigger, chain });
-    const trace = await fetchTraceWhenReady(enqueue.trace_id, 3);
+    const trace = await fetchTraceWhenReady(enqueue.trace_id, 5);
+    const messagingSpans = [
+      ...spansByKind(trace, 'producer'),
+      ...spansByKind(trace, 'consumer'),
+    ];
+    expect(messagingSpans).toHaveLength(4);
 
-    const producer = spanByOperation(trace, 'async_task/tasks_app.tasks.noop');
-    const consumer = spanByOperation(trace, 'run/tasks_app.tasks.noop');
-
-    expect(tag(producer, 'django_q2.broker.type')).toBe('orm');
-    expect(tag(consumer, 'django_q2.broker.type')).toBe('orm');
+    for (const span of messagingSpans) {
+      expect(tag(span, 'django_q2.broker.type'), `missing broker.type on ${span.operationName}`).toBe('orm');
+    }
   });
 
   test('broker.type appears on a failing task too', async ({ request }) => {
@@ -351,10 +350,10 @@ test.describe('django_q2.timeout — per-task budget', () => {
     }
   });
 
-  test('timeout=0 falls back to Conf.TIMEOUT on consumer (zero is not a real budget)', async ({ request }) => {
+  test('timeout=0 is on neither span, and neither is Conf.TIMEOUT (zero is not a real budget)', async ({ request }) => {
     // Stamping `timeout=0` on the span would mislead "duration ≥ timeout"
-    // alerting (any non-instant task would look over-budget). When the task
-    // dict carries 0, the consumer side rejects it and falls back to Conf.
+    // alerting (any non-instant task would look over-budget). The 60 of the
+    // cluster would be wrong too: the worker doesn't apply it to this task.
     const trigger = unique('e2e-timeout-zero');
 
     const enqueue = await enqueueTask(request, {
@@ -369,8 +368,6 @@ test.describe('django_q2.timeout — per-task budget', () => {
     const consumer = spanByOperation(trace, 'run/tasks_app.tasks.noop');
 
     expect(tag(producer, 'django_q2.timeout')).toBeUndefined();
-    // Conf.TIMEOUT=60 wins on the consumer side because task["timeout"]=0 is
-    // rejected by the positive-int gate.
-    expect(tag(consumer, 'django_q2.timeout')).toBe(60);
+    expect(tag(consumer, 'django_q2.timeout')).toBeUndefined();
   });
 });

@@ -35,27 +35,14 @@ def early_import_probe(payload: str) -> str:
     return payload
 
 
-def early_import_witness(payload: str) -> str:
-    """
-    Do nothing, under a name only one E2E spec enqueues, through `/api/enqueue/`.
-
-    Its publish sample reaching the metrics backend shows that the web process
-    has exported what it recorded up to that enqueue — which is what lets the
-    spec assert that an earlier enqueue recorded nothing.
-    """
-    return payload
-
-
 def chained_failure() -> None:
     """
     Raise a `RuntimeError` whose `__cause__` is a `ValueError`.
 
-    Used by the juice fork's E2E to assert the instrumentor walks the exception
-    chain and emits one OTel `exception` event per cause link — operators
-    filtering on `exception.type=ValueError` should be able to find this run
-    even though the outer raise was a `RuntimeError`. Upstream `django-q2`
-    can't surface chained exceptions structurally because the live exception
-    object is gone by the time `post_execute_in_worker` fires.
+    Used by the E2E to assert the instrumentor walks the exception chain and
+    emits one OTel `exception` event per cause link — operators filtering on
+    `exception.type=ValueError` should be able to find this run even though the
+    outer raise was a `RuntimeError`.
     """
     try:
         raise ValueError("inner cause")
@@ -71,11 +58,11 @@ def retry_boom() -> None:
     OR `task["ack_failure"]` is True — so default behavior on failure (no
     `ack_failure` kwarg) means no ack, the broker lock expires after
     `Q_CLUSTER["retry"]` seconds, and the broker re-pops the same task. At
-    that point the juice fork's pusher reads `Task.attempt_count` and stamps
+    that point the pusher reads `Task.attempt_count` and stamps
     `task["attempt"] = N`. The consumer span then carries
-    `django_q2.attempt=N`, proving Item B end-to-end. Capped via
-    `Q_CLUSTER["max_attempts"]` so the monitor eventually force-acks (which
-    stops the retry loop after a known number of attempts).
+    `django_q2.attempt=N`. Capped via `Q_CLUSTER["max_attempts"]` so the
+    monitor eventually force-acks (which stops the retry loop after a known
+    number of attempts).
     """
     raise RuntimeError("retry-boom")
 
@@ -176,7 +163,6 @@ TASK_REGISTRY = {
     "add": "tasks_app.tasks.add",
     "boom": "tasks_app.tasks.boom",
     "early_import_probe": "tasks_app.tasks.early_import_probe",
-    "early_import_witness": "tasks_app.tasks.early_import_witness",
     "chained_failure": "tasks_app.tasks.chained_failure",
     "retry_boom": "tasks_app.tasks.retry_boom",
     "count_results": "tasks_app.tasks.count_results",

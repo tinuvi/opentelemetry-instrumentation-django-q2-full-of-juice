@@ -5,7 +5,7 @@ No models — this module is here for *when* Django imports it.
 `AppConfig.ready()`, and `TasksAppConfig.ready()` is where the instrumentor is
 installed. So the name bound below is what a module holds when it runs
 `from django_q.tasks import async_task` too early for the instrumentor's
-wrapper: the provider's own function. `views.enqueue_early_import` enqueues
+wrapper: django-q2's own function. `views.enqueue_early_import` enqueues
 through it.
 """
 

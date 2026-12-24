@@ -2,7 +2,7 @@
 Keep what a django-q2 cluster does for itself out of the traces.
 
 A cluster polls its queue, reports its status and looks for due schedules all the
-time, and keeps the books of every task it runs. With a database or a Redis
+time, and keeps the books of every task it runs. With a database or a cache
 instrumentation active, each of those statements is a trace of its own: a root
 CLIENT span that belongs to no task. Four methods are wrapped so that they run
 with instrumentation suppressed. Three things have to hold, and whatever isn't
@@ -63,7 +63,7 @@ def _silence_django_q_query(wrapped: Any, instance: Any, args: Any, kwargs: Any)
 
 
 _WRAPPERS = (
-    # The status of the cluster, which goes to the cache or to the broker.
+    # The status of the cluster, which goes to the cache.
     ("django_q.status", "Stat", "save", _silence),
     # The queries on the queue, the schedules and the results. The method and not
     # `connection.execute_wrappers`: that list is a stack, and a wrapper added while

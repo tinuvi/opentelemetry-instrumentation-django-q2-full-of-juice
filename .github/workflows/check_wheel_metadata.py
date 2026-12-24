@@ -14,10 +14,11 @@ Checks:
     - django, opentelemetry-api, opentelemetry-instrumentation,
       opentelemetry-semantic-conventions and wrapt each appear as an
       unconditional Requires-Dist (no `extra ==` marker).
-    - Neither django-q2 nor django-q2-full-of-juice appears unconditionally
-      (they must only ride the instruments-any extra, never the runtime deps).
-    - Both django-q2 and django-q2-full-of-juice appear gated by
-      `extra == "instruments-any"`, and Provides-Extra: instruments-any is present.
+    - no distribution of the `django_q` package appears unconditionally:
+      django-q2-full-of-juice must only ride the instruments extra, and django-q2
+      would overwrite its files.
+    - django-q2-full-of-juice appears gated by `extra == "instruments"`, and
+      Provides-Extra: instruments is present.
 
 Exit code: 0 if every check passes, 1 otherwise.
 """
@@ -34,8 +35,9 @@ REQUIRED_UNCONDITIONAL = (
     "opentelemetry-semantic-conventions",
     "wrapt",
 )
-INSTRUMENTS_EXTRA = "instruments-any"
-INSTRUMENTS_PROVIDERS = ("django-q2", "django-q2-full-of-juice")
+INSTRUMENTS_EXTRA = "instruments"
+INSTRUMENTED_LIBRARY = "django-q2-full-of-juice"
+DJANGO_Q_DISTRIBUTIONS = (INSTRUMENTED_LIBRARY, "django-q2")
 
 _NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _EXTRA_RE = re.compile(r"""extra\s*==\s*['"]([^'"]+)['"]""")
@@ -94,16 +96,16 @@ def check(wheel_path):
         if name not in unconditional:
             errors.append(f"missing unconditional Requires-Dist for '{name}'")
 
-    for name in INSTRUMENTS_PROVIDERS:
+    for name in DJANGO_Q_DISTRIBUTIONS:
         if name in unconditional:
             errors.append(
-                f"'{name}' appears as an UNCONDITIONAL Requires-Dist — it must "
-                f"only ride the '{INSTRUMENTS_EXTRA}' extra (poetry-core legacy-mode footgun, issue #3)"
+                f"'{name}' appears as an UNCONDITIONAL Requires-Dist — the runtime dependencies "
+                f"must not bring in the `django_q` package (issue #3)"
             )
-        if INSTRUMENTS_EXTRA not in extra_gated.get(name, set()):
-            errors.append(
-                f"'{name}' is missing the `extra == \"{INSTRUMENTS_EXTRA}\"` Requires-Dist marker"
-            )
+    if INSTRUMENTS_EXTRA not in extra_gated.get(INSTRUMENTED_LIBRARY, set()):
+        errors.append(
+            f"'{INSTRUMENTED_LIBRARY}' is missing the `extra == \"{INSTRUMENTS_EXTRA}\"` Requires-Dist marker"
+        )
 
     if INSTRUMENTS_EXTRA not in provides_extra:
         errors.append(f"missing 'Provides-Extra: {INSTRUMENTS_EXTRA}'")

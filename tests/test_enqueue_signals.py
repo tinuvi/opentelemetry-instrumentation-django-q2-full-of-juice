@@ -1,11 +1,4 @@
-"""
-The publish timed between `pre_enqueue` and `post_enqueue`.
-
-Every class here asks for a provider that sends `post_enqueue` — the real pair
-when the suite runs against `django-q2-full-of-juice`, an emulation of its
-contract when it runs against upstream `django-q2` (see `tests/provider.py`) —
-except the last one, which pins what stays in place without the signal.
-"""
+"""The publish timed between `pre_enqueue` and `post_enqueue`."""
 
 from __future__ import annotations
 
@@ -45,19 +38,13 @@ from opentelemetry_instrumentation_django_q2.instrumentor import (
     _connect_ahead_of_other_receivers,
 )
 from opentelemetry_instrumentation_django_q2.utils import OTEL_CARRIER_KEY
-from tests.provider import (
-    PROVIDER_SENDS_CHAIN_PROGRESS,
-    ProviderWithoutPostEnqueue,
-    ProviderWithPostEnqueue,
-    send_post_enqueue,
-)
+from tests.helpers import send_post_enqueue
 
 SCOPE = "opentelemetry_instrumentation_django_q2.instrumentor"
 LOGGER = "opentelemetry_instrumentation_django_q2"
 SLOW_SECONDS = 0.05
-# How far a histogram point may exceed the span of the same publish. The two
-# read different clocks, and on the wrapper path the point is taken a moment
-# after the span has ended.
+# How far a histogram point may exceed the span of the same publish: the two
+# read different clocks.
 TIMING_SLACK = 0.25
 
 
@@ -99,14 +86,14 @@ def _failing_dumps(exc: BaseException):
     return mock.patch.object(SignedPackage, "dumps", staticmethod(dumps))
 
 
-class _PairedPublishTestCase(ProviderWithPostEnqueue, TestBase, TestCase):
-    """Instruments against a provider that sends `post_enqueue`, with helpers to read what came out."""
+class _PairedPublishTestCase(TestBase, TestCase):
+    """Instruments django-q2, with helpers to read what came out."""
 
     def setUp(self):
         super().setUp()
         _start_from_an_empty_context(self)
         # What a module holds after `from django_q.tasks import async_task` ran
-        # before `instrument()`: the provider's own function, not the wrapper.
+        # before `instrument()`: django-q2's own function, not the wrapper.
         self.async_task_imported_before_instrument = django_q.tasks.async_task
         self.connect_before_instrument()
         self.instrumentor = DjangoQ2Instrumentor()
@@ -152,13 +139,8 @@ class _PairedPublishTestCase(ProviderWithPostEnqueue, TestBase, TestCase):
 class PublishBetweenSignalsTests(_PairedPublishTestCase):
     """One PRODUCER span and one histogram point per enqueue, both covering the real publish."""
 
-    def test_instrument_detects_the_signal(self):
-        self.assertTrue(self.instrumentor._enqueue_signals_connected)
-
     def test_reference_taken_before_instrument_gets_a_real_duration(self):
-        # The case the wrapper can't reach. Without `post_enqueue` this call gets
-        # a span of ~0 duration and no histogram point (pinned at the bottom of
-        # this module).
+        # The case the wrapper can't reach.
         self.assertFalse(hasattr(self.async_task_imported_before_instrument, "__wrapped__"))
 
         with _slow_dumps():
@@ -245,8 +227,7 @@ class PublishBetweenSignalsTests(_PairedPublishTestCase):
 
     def test_destination_resolves_to_the_configured_cluster(self):
         # Span and histogram agree with what the consumer side reports, for a
-        # reference taken before `instrument()` too (its fallback span used to
-        # say "default").
+        # reference taken before `instrument()` too.
         self.async_task_imported_before_instrument("tests.fixtures.noop", sync=True)
 
         self.assertEqual(self.only_producer_span().attributes["messaging.destination.name"], "test-cluster")
@@ -305,7 +286,7 @@ class QuietOnNormalEnqueuesTests(_PairedPublishTestCase):
 
 
 class FailedPublishTests(_PairedPublishTestCase):
-    """A publish that fails ends the span as an error and is counted as one, as on the wrapper path."""
+    """A publish that fails ends the span as an error and is counted as one."""
 
     def test_exception_marks_span_and_histogram_and_still_reaches_the_caller(self):
         failure = RuntimeError("signing broke")
@@ -328,8 +309,8 @@ class FailedPublishTests(_PairedPublishTestCase):
         self.assertEqual(self.publish_count(status="success"), 0)
 
     def test_base_exception_counts_as_error_without_an_error_span(self):
-        # `trace.use_span` — what ends the span on the wrapper path — records
-        # `Exception` only; the wrapper's histogram counts any `BaseException`.
+        # As with `trace.use_span`, only an `Exception` is an error of the span.
+        # The histogram counts any `BaseException`.
         with _failing_dumps(_Interrupt()), self.assertRaises(_Interrupt):
             self.async_task_imported_before_instrument("tests.fixtures.add", 1, 2)
 
@@ -431,27 +412,13 @@ class NestedPublishTests(_PairedPublishTestCase):
         self.assertLessEqual(first.start_time, second.start_time)
         self.assertGreaterEqual(first.end_time, second.end_time)
         self.assertEqual(second.context.trace_id, first.context.trace_id)
-        if PROVIDER_SENDS_CHAIN_PROGRESS:
-            # The fork restores the finished link's context around the enqueue.
-            self.assertEqual(second.parent.span_id, first_run.context.span_id)
+        # The finished link's context is restored around the enqueue.
+        self.assertEqual(second.parent.span_id, first_run.context.span_id)
         self.assert_nothing_left_open()
 
 
 class ChainProgressPairTests(_PairedPublishTestCase):
     """`pre_chain_progress`, `pre_enqueue`, `post_enqueue`, `post_chain_progress` — the monitor's order."""
-
-    def setUp(self):
-        self._own_chain_signals = not PROVIDER_SENDS_CHAIN_PROGRESS
-        if self._own_chain_signals:
-            django_q.signals.pre_chain_progress = Signal()
-            django_q.signals.post_chain_progress = Signal()
-        super().setUp()
-
-    def tearDown(self):
-        super().tearDown()
-        if self._own_chain_signals:
-            del django_q.signals.pre_chain_progress
-            del django_q.signals.post_chain_progress
 
     def test_next_link_parents_under_the_finished_link_and_everything_unwinds(self):
         trace_id = 0xDEADBEEFCAFEBABE0011223344556677
@@ -942,27 +909,24 @@ class ReportAfterRestoreTests(_PairedPublishTestCase):
         self.assertEqual(producer.parent.span_id, request.get_span_context().span_id)
 
 
-class _FailureBeforePreEnqueueScenario:
+class FailureBeforePreEnqueueTests(_PairedPublishTestCase):
     """
-    `async_task` raises before it sends `pre_enqueue`. The same outcome is expected with and without `post_enqueue`.
+    `async_task` raises before it sends `pre_enqueue`.
 
     No signal reports such a call. A caller that goes through the wrapper has
-    it reported there; one that bypasses the wrapper gets nothing, as before.
+    it reported there; one that bypasses the wrapper gets nothing.
     """
 
     def test_wrapped_call_is_reported_by_the_wrapper(self):
-        tracer = self.tracer_provider.get_tracer(__name__)
-        with tracer.start_as_current_span("request") as request:
+        with self._tracer.start_as_current_span("request") as request:
             with (
                 mock.patch("django_q.tasks.get_broker", side_effect=RuntimeError("broker down")),
                 self.assertRaises(RuntimeError),
             ):
                 django_q.tasks.async_task("tests.fixtures.add", 1, 2, cluster="custom-q")
-            self.assertIs(trace.get_current_span(), request)
+            self.assert_nothing_left_open(current_span=request)
 
-        producers = [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER]
-        self.assertEqual(len(producers), 1)
-        producer = producers[0]
+        producer = self.only_producer_span()
         self.assertEqual(producer.name, "async_task/tests.fixtures.add")
         self.assertEqual(producer.parent.span_id, request.get_span_context().span_id)
         self.assertLessEqual(producer.start_time, producer.end_time)
@@ -980,10 +944,8 @@ class _FailureBeforePreEnqueueScenario:
                 "django_q2.broker.type": "orm",
             },
         )
-        metrics = [m for m in self.get_sorted_metrics(SCOPE) if m.name == _PUBLISH_DURATION_METRIC]
-        points = [point for metric in metrics for point in metric.data.data_points]
         self.assertEqual(
-            [(dict(point.attributes), point.count) for point in points],
+            [(dict(point.attributes), point.count) for point in self.publish_points()],
             [
                 (
                     {
@@ -995,25 +957,15 @@ class _FailureBeforePreEnqueueScenario:
                 )
             ],
         )
-        self.assertEqual(_OPEN_PUBLISHES.get(), ())
 
     def test_base_exception_is_counted_without_an_error_span(self):
         with mock.patch("django_q.tasks.get_broker", side_effect=_Interrupt()), self.assertRaises(_Interrupt):
             django_q.tasks.async_task("tests.fixtures.add", 1, 2)
 
-        producers = [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER]
-        self.assertEqual([producer.status.status_code for producer in producers], [StatusCode.UNSET])
-        metrics = [m for m in self.get_sorted_metrics(SCOPE) if m.name == _PUBLISH_DURATION_METRIC]
-        points = [point for metric in metrics for point in metric.data.data_points]
+        self.assertEqual(self.only_producer_span().status.status_code, StatusCode.UNSET)
+        points = self.publish_points()
         self.assertEqual([(point.attributes["status"], point.count) for point in points], [("error", 1)])
-        self.assertIs(trace.get_current_span(), trace.INVALID_SPAN)
-
-    def _producers(self):
-        return [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER]
-
-    def _publish_points(self):
-        metrics = [m for m in self.get_sorted_metrics(SCOPE) if m.name == _PUBLISH_DURATION_METRIC]
-        return [point for metric in metrics for point in metric.data.data_points]
+        self.assert_nothing_left_open()
 
     def _fail_before_pre_enqueue(self, *args, get_broker=None, **kwargs):
         get_broker = get_broker or mock.Mock(side_effect=RuntimeError("broker down"))
@@ -1027,9 +979,9 @@ class _FailureBeforePreEnqueueScenario:
 
         self._fail_before_pre_enqueue("tests.fixtures.add", 1, 2, get_broker=slow_then_down)
 
-        (producer,) = self._producers()
+        producer = self.only_producer_span()
         self.assertGreaterEqual(_seconds(producer), SLOW_SECONDS)
-        (point,) = self._publish_points()
+        (point,) = self.publish_points()
         self.assertGreaterEqual(point.sum, SLOW_SECONDS)
         self.assertLessEqual(point.sum, _seconds(producer) + TIMING_SLACK)
 
@@ -1037,18 +989,18 @@ class _FailureBeforePreEnqueueScenario:
         self._fail_before_pre_enqueue("tests.fixtures.add", 1, 2)
 
         # No task dict was seen, so the configured cluster name wasn't looked up.
-        (producer,) = self._producers()
+        producer = self.only_producer_span()
         self.assertEqual(producer.attributes["messaging.destination.name"], "default")
-        (point,) = self._publish_points()
+        (point,) = self.publish_points()
         self.assertEqual(point.attributes["messaging.destination.name"], "default")
 
     def test_function_passed_by_keyword_names_the_span_and_the_point(self):
         self._fail_before_pre_enqueue(func="tests.fixtures.add")
 
-        (producer,) = self._producers()
+        producer = self.only_producer_span()
         self.assertEqual(producer.name, "async_task/tests.fixtures.add")
         self.assertEqual(producer.attributes["django_q2.func"], "tests.fixtures.add")
-        (point,) = self._publish_points()
+        (point,) = self.publish_points()
         self.assertEqual(point.attributes["django_q2.func"], "tests.fixtures.add")
 
     def test_reference_taken_before_instrument_gets_nothing(self):
@@ -1058,14 +1010,8 @@ class _FailureBeforePreEnqueueScenario:
         ):
             self.async_task_imported_before_instrument("tests.fixtures.add", 1, 2)
 
-        self.assertEqual(
-            [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER], []
-        )
-        self.assertEqual([m for m in self.get_sorted_metrics(SCOPE) if m.name == _PUBLISH_DURATION_METRIC], [])
-
-
-class FailureBeforePreEnqueueWithPostEnqueueTests(_FailureBeforePreEnqueueScenario, _PairedPublishTestCase):
-    """With `post_enqueue`: the wrapper opens no span of its own, but still reports this call."""
+        self.assertEqual(self.producer_spans(), [])
+        self.assertEqual(self.publish_points(), [])
 
     def test_failure_while_reporting_does_not_replace_the_callers_exception(self):
         broken_histogram = mock.Mock(record=mock.Mock(side_effect=ValueError("metrics broke")))
@@ -1080,23 +1026,6 @@ class FailureBeforePreEnqueueWithPostEnqueueTests(_FailureBeforePreEnqueueScenar
             self.assert_nothing_left_open(current_span=request)
 
         broken_histogram.record.assert_called_once()
-
-
-class FailureBeforePreEnqueueWithoutPostEnqueueTests(
-    _FailureBeforePreEnqueueScenario, ProviderWithoutPostEnqueue, TestBase, TestCase
-):
-    """Without `post_enqueue`: the wrapper's own span, as it always was."""
-
-    def setUp(self):
-        super().setUp()
-        _start_from_an_empty_context(self)
-        self.async_task_imported_before_instrument = django_q.tasks.async_task
-        self.instrumentor = DjangoQ2Instrumentor()
-        self.instrumentor.instrument(tracer_provider=self.tracer_provider, meter_provider=self.meter_provider)
-
-    def tearDown(self):
-        self.instrumentor.uninstrument()
-        super().tearDown()
 
 
 class PairingByTaskObjectTests(_PairedPublishTestCase):
@@ -2377,9 +2306,7 @@ class TaskReferenceTests(_PairedPublishTestCase):
     def _open_a_publish_with_a_watched_argument(self):
         payload = _Payload()
         task = _task("watched", args=(payload,))
-        # The handler itself, not the signal: the emulated provider remembers
-        # the tasks it sees on `pre_enqueue`.
-        self.instrumentor._on_pre_enqueue_open_publish(sender="django_q", task=task)
+        self.instrumentor._on_pre_enqueue(sender="django_q", task=task)
         return task, weakref.ref(payload)
 
     def test_closed_publish_releases_the_task_even_for_a_copy_of_the_context(self):
@@ -2423,7 +2350,7 @@ class TaskReferenceTests(_PairedPublishTestCase):
 
     def test_publish_abandoned_above_a_closed_one_releases_its_task_too(self):
         outer = _task("outer")
-        self.instrumentor._on_pre_enqueue_open_publish(sender="django_q", task=outer)
+        self.instrumentor._on_pre_enqueue(sender="django_q", task=outer)
         inner, watcher = self._open_a_publish_with_a_watched_argument()
         snapshot = contextvars.copy_context()
         del inner
@@ -2574,7 +2501,7 @@ class ContextIsolationTests(_PairedPublishTestCase):
         self.assert_nothing_left_open()
 
 
-class UnsampledPublishTests(ProviderWithPostEnqueue, TestBase, TestCase):
+class UnsampledPublishTests(TestBase, TestCase):
     """A span that records nothing still pairs, propagates and is timed."""
 
     def _publish(self, tracer_provider):
@@ -2612,12 +2539,10 @@ class UnsampledPublishTests(ProviderWithPostEnqueue, TestBase, TestCase):
         self.assertNotIn("traceparent", task[OTEL_CARRIER_KEY])
 
 
-class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
+class LifecycleTests(TestBase, TestCase):
     """instrument() / uninstrument() with the signal pair."""
 
     def tearDown(self):
-        # Here and not in a cleanup: cleanups run after `tearDown`, when the
-        # provider has already been put back as it was.
         DjangoQ2Instrumentor().uninstrument()
         super().tearDown()
 
@@ -2631,14 +2556,13 @@ class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
         return [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER]
 
     def test_uninstrument_disconnects_both_signals_and_unwraps(self):
-        provider_async_task = django_q.tasks.async_task
+        original_async_task = django_q.tasks.async_task
         instrumentor = self._instrumented()
         instrumentor.uninstrument()
 
-        self.assertFalse(instrumentor._enqueue_signals_connected)
-        self.assertIs(django_q.tasks.async_task, provider_async_task)
+        self.assertIs(django_q.tasks.async_task, original_async_task)
         # `disconnect` says whether there was anything to disconnect.
-        self.assertFalse(pre_enqueue.disconnect(instrumentor._on_pre_enqueue_open_publish))
+        self.assertFalse(pre_enqueue.disconnect(instrumentor._on_pre_enqueue))
         self.assertFalse(django_q.signals.post_enqueue.disconnect(instrumentor._on_post_enqueue))
         task = _task("after-uninstrument")
         pre_enqueue.send(sender="django_q", task=task)
@@ -2647,20 +2571,6 @@ class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
 
         self.assertEqual(self._producer_spans(), [])
         self.assertNotIn(OTEL_CARRIER_KEY, task)
-        self.assertEqual(_OPEN_PUBLISHES.get(), ())
-
-    def test_uninstrument_tolerates_a_provider_that_no_longer_exposes_the_signal(self):
-        instrumentor = self._instrumented()
-        post_enqueue = django_q.signals.post_enqueue
-        # The receiver this teardown couldn't reach.
-        self.addCleanup(post_enqueue.disconnect, instrumentor._on_post_enqueue)
-
-        with mock.patch.dict(vars(django_q.signals)):
-            del django_q.signals.post_enqueue
-            instrumentor.uninstrument()
-
-        self.assertFalse(instrumentor._enqueue_signals_connected)
-        self.assertFalse(pre_enqueue.disconnect(instrumentor._on_pre_enqueue_open_publish))
         self.assertEqual(_OPEN_PUBLISHES.get(), ())
 
     def test_uninstrument_closes_a_publish_that_is_open(self):
@@ -2700,24 +2610,20 @@ class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
         self.assertEqual(left_open, [1])
         self.assertEqual(_OPEN_PUBLISHES.get(), ())
 
-    def test_mode_is_settled_before_the_wrapper_can_be_called(self):
-        # A call that found the wrapper installed while the signals were not
-        # yet connected would be timed by the wrapper and, once they connect
-        # mid-call, by the signals too.
+    def test_receivers_are_connected_before_the_wrapper_can_be_called(self):
+        # The wrapper opens no span: a call that went through it while the
+        # receivers were not connected yet would leave none.
         _start_from_an_empty_context(self)
         instrumentor = DjangoQ2Instrumentor()
         install_wrapper = instrumentor_module.wrap_function_wrapper
-        seen: dict = {}
 
         def install_and_enqueue(module, name, wrapper):
-            seen["mode_settled"] = instrumentor._enqueue_signals_connected
             install_wrapper(module, name, wrapper)
             django_q.tasks.async_task("tests.fixtures.noop", sync=True)
 
         with mock.patch.object(instrumentor_module, "wrap_function_wrapper", install_and_enqueue):
             instrumentor.instrument(tracer_provider=self.tracer_provider)
 
-        self.assertEqual(seen, {"mode_settled": True})
         self.assertEqual(len(self._producer_spans()), 1)
         self.assertEqual(_OPEN_PUBLISHES.get(), ())
 
@@ -2727,7 +2633,7 @@ class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
         # missing at that instant, it must not be the one that closes.
         _start_from_an_empty_context(self)
         instrumentor = DjangoQ2Instrumentor()
-        receivers = (instrumentor._on_pre_enqueue_open_publish, instrumentor._on_post_enqueue)
+        receivers = (instrumentor._on_pre_enqueue, instrumentor._on_post_enqueue)
         left_open: list[int] = []
 
         def publish():
@@ -2779,15 +2685,15 @@ class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
 
     def test_constructing_the_instrumentor_again_keeps_the_live_state(self):
         # `BaseInstrumentor` is a singleton whose `__init__` runs on every
-        # `DjangoQ2Instrumentor()`. Resetting there would forget that the
-        # signals are connected, and `uninstrument()` would leave them so.
+        # `DjangoQ2Instrumentor()`, the `DjangoQ2Instrumentor().uninstrument()`
+        # teardown included.
         instrumentor = self._instrumented()
+        instrumentor._on_post_spawn(sender="django_q", proc_name="Process-1:1")
 
         again = DjangoQ2Instrumentor()
 
         self.assertIs(again, instrumentor)
-        self.assertTrue(again._enqueue_signals_connected)
-        self.assertEqual(again._broker_type, "orm")
+        self.assertEqual(again._worker_name, "Process-1:1")
 
         DjangoQ2Instrumentor().uninstrument()
         task = _task("after-teardown")
@@ -2795,28 +2701,6 @@ class LifecycleTests(ProviderWithPostEnqueue, TestBase, TestCase):
         send_post_enqueue(task)
         self.assertEqual(self._producer_spans(), [])
         self.assertEqual(_OPEN_PUBLISHES.get(), ())
-
-
-class FirstInstrumentWithoutPostEnqueueTests(ProviderWithoutPostEnqueue, TestBase, TestCase):
-    """An instrumentor that has never seen `post_enqueue` starts on the wrapper path, not only one that came back to it."""
-
-    def test_publish_is_timed_by_the_wrapper(self):
-        _start_from_an_empty_context(self)
-        # `DjangoQ2Instrumentor()` hands out one object per process, and the
-        # suite has used it by now: build another, as a new process would.
-        with mock.patch.object(DjangoQ2Instrumentor, "_instance", None):
-            instrumentor = DjangoQ2Instrumentor()
-            instrumentor.instrument(tracer_provider=self.tracer_provider, meter_provider=self.meter_provider)
-            try:
-                with _slow_dumps():
-                    django_q.tasks.async_task("tests.fixtures.noop", sync=True)
-            finally:
-                instrumentor.uninstrument()
-
-        (producer,) = [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER]
-        self.assertGreaterEqual(_seconds(producer), SLOW_SECONDS)
-        metrics = [m for m in self.get_sorted_metrics(SCOPE) if m.name == _PUBLISH_DURATION_METRIC]
-        self.assertEqual(sum(point.count for metric in metrics for point in metric.data.data_points), 1)
 
 
 class StableNamesTests(TestCase):
@@ -2827,48 +2711,3 @@ class StableNamesTests(TestCase):
         self.assertEqual(_TIMEOUT_STASH_KEY, "_otel_timeout")
         self.assertEqual(_PUBLISH_DURATION_METRIC, "django_q2.publish.duration")
         self.assertEqual(_TASK_DURATION_METRIC, "django_q2.task.duration")
-
-
-class WithoutPostEnqueueTests(ProviderWithoutPostEnqueue, TestBase, TestCase):
-    """No `post_enqueue` (upstream django-q2, older fork releases): the wrapper path, as it was."""
-
-    def setUp(self):
-        super().setUp()
-        _start_from_an_empty_context(self)
-        self.async_task_imported_before_instrument = django_q.tasks.async_task
-        self.instrumentor = DjangoQ2Instrumentor()
-        self.instrumentor.instrument(tracer_provider=self.tracer_provider, meter_provider=self.meter_provider)
-
-    def tearDown(self):
-        self.instrumentor.uninstrument()
-        super().tearDown()
-
-    def _publish_points(self):
-        metrics = [m for m in self.get_sorted_metrics(SCOPE) if m.name == _PUBLISH_DURATION_METRIC]
-        return [point for metric in metrics for point in metric.data.data_points]
-
-    def test_instrument_keeps_the_wrapper_path(self):
-        self.assertFalse(self.instrumentor._enqueue_signals_connected)
-        self.assertTrue(hasattr(django_q.tasks.async_task, "__wrapped__"))
-
-    def test_wrapped_call_is_timed_by_the_wrapper(self):
-        with _slow_dumps():
-            django_q.tasks.async_task("tests.fixtures.noop", sync=True)
-
-        producer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER)
-        self.assertGreaterEqual(_seconds(producer), SLOW_SECONDS)
-        self.assertEqual(sum(point.count for point in self._publish_points()), 1)
-        self.assertEqual(_OPEN_PUBLISHES.get(), ())
-
-    def test_reference_taken_before_instrument_keeps_the_fallback_span(self):
-        # The limitation `post_enqueue` lifts: the span ends inside the
-        # `pre_enqueue` handler and nothing records the histogram.
-        with _slow_dumps():
-            self.async_task_imported_before_instrument("tests.fixtures.noop", sync=True)
-
-        producers = [s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.PRODUCER]
-        self.assertEqual(len(producers), 1)
-        self.assertLess(_seconds(producers[0]), SLOW_SECONDS)
-        self.assertEqual(producers[0].attributes["messaging.destination.name"], "default")
-        self.assertEqual(self._publish_points(), [])
-        self.assertEqual(_OPEN_PUBLISHES.get(), ())

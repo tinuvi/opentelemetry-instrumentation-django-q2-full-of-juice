@@ -273,8 +273,7 @@ export async function enqueueTask(
     kwargs?: Record<string, unknown>;
     // `q_options` forwards django-q2 control kwargs (`ack_failure`, `group`,
     // `cluster`, ...) — kept distinct from `kwargs` so they can't collide with
-    // the task function's signature. Used by the juice retry spec to enable
-    // `ack_failure=True`.
+    // the task function's signature.
     q_options?: Record<string, unknown>;
   },
 ): Promise<{ task_id: string; task: string; trace_id: string }> {

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+from timeit import default_timer
 from unittest import mock
 
 import django_q.tasks
 from django.test import TestCase
 from django_q.signals import post_execute_in_worker, pre_execute
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.test.test_base import TestBase
 
-from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
+from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor, __version__
+from opentelemetry_instrumentation_django_q2.instrumentor import _SCHEMA_URL
 from opentelemetry_instrumentation_django_q2.utils import OTEL_CARRIER_KEY
-from tests.provider import ProviderWithoutPostEnqueue, ProviderWithPostEnqueue
 
 SCOPE = "opentelemetry_instrumentation_django_q2.instrumentor"
 HISTOGRAM_NAME = "django_q2.task.duration"
@@ -69,6 +72,28 @@ class TaskDurationHistogramTests(TestBase, TestCase):
         # django-q2's pusher stamps `task["cluster"]` server-side.
         self.assertEqual(point.attributes["messaging.destination.name"], "test-cluster")
 
+    def test_point_is_the_time_the_task_took(self):
+        started = default_timer()
+        django_q.tasks.async_task("tests.fixtures.sleepy", 0.05, sync=True)
+        elapsed = default_timer() - started
+
+        (point,) = _data_points(self._read_histogram())
+        self.assertGreaterEqual(point.sum, 0.05)
+        self.assertLessEqual(point.sum, elapsed)
+
+    def test_meter_provider_of_the_user_gets_the_metrics(self):
+        # Not the global one, which is where they go without the argument.
+        reader = InMemoryMetricReader()
+        self.instrumentor.uninstrument()
+        self.instrumentor.instrument(meter_provider=MeterProvider(metric_readers=[reader]))
+
+        django_q.tasks.async_task("tests.fixtures.noop", sync=True)
+
+        (resource,) = reader.get_metrics_data().resource_metrics
+        (scope,) = resource.scope_metrics
+        self.assertEqual({metric.name for metric in scope.metrics}, {HISTOGRAM_NAME, PUBLISH_HISTOGRAM_NAME})
+        self.assertEqual((scope.scope.version, scope.scope.schema_url), (__version__, _SCHEMA_URL))
+
     def test_failed_task_records_status_error(self):
         # Async-mode failure: worker.py sets task["success"]=False *before* firing
         # post_execute_in_worker, so the handler can label the histogram error.
@@ -125,13 +150,13 @@ class TaskDurationHistogramTests(TestBase, TestCase):
         self.assertEqual(after, before)
 
 
-class PublishDurationHistogramTests(ProviderWithoutPostEnqueue, TestBase, TestCase):
+class PublishDurationHistogramTests(TestBase, TestCase):
     """
     Producer-side histogram.
 
     Mirrors the consumer-side `django_q2.task.duration`: same unit / status
-    cardinality, but timed from the async_task wrap so it reflects broker.enqueue
-    + signing roundtrip (async mode) or the inline run (sync mode).
+    cardinality, but timed from `pre_enqueue` to `post_enqueue` so it reflects
+    broker.enqueue + signing roundtrip (async mode) or the inline run (sync mode).
     """
 
     def setUp(self):
@@ -245,15 +270,6 @@ class PublishDurationHistogramTests(ProviderWithoutPostEnqueue, TestBase, TestCa
 
         after = sum(p.count for p in _data_points(self._read_publish_histogram()))
         self.assertEqual(after, before)
-
-
-class PublishDurationHistogramWithPostEnqueueTests(ProviderWithPostEnqueue, PublishDurationHistogramTests):
-    """
-    The same assertions, with the histogram recorded on `post_enqueue`.
-
-    Name, unit, labels and the success / error split must not depend on where
-    the point is recorded.
-    """
 
 
 class TaskDurationStartTimeHousekeepingTests(TestBase):
