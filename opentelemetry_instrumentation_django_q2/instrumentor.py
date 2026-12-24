@@ -1069,7 +1069,7 @@ def _live_exception_from(exc_info: Any) -> BaseException | None:
         return None
     try:
         exc = exc_info[1]
-    except (TypeError, IndexError):
+    except TypeError, IndexError:
         return None
     return exc if isinstance(exc, BaseException) else None
 

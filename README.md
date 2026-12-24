@@ -17,7 +17,7 @@ Or, with Poetry:
 poetry add opentelemetry-instrumentation-django-q2-full-of-juice django-q2-full-of-juice
 ```
 
-Requires Python ≥ 3.12, Django ≥ 5.2.11, and django-q2-full-of-juice ≥ 0.5.0.
+Requires Python ≥ 3.14, Django 5.2 (≥ 5.2.11) or 6.x, and django-q2-full-of-juice ≥ 0.5.0.
 
 The original [`django-q2`](https://github.com/django-q2/django-q2) is not supported: with it, or with an older django-q2-full-of-juice, `instrument()` logs an error and instruments nothing. If you are moving from it, uninstall it **before** you install django-q2-full-of-juice. Both ship the same `django_q` package, and pip lets one overwrite the files of the other without a warning.
 
@@ -29,7 +29,7 @@ from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
 DjangoQ2Instrumentor().instrument()
 ```
 
-Call this in your project's `AppConfig.ready()`: the processes of the cluster inherit it when they are forked, and run it themselves when they aren't (the default on Linux from Python 3.14 on). Zero-code activation through the `opentelemetry-instrument` CLI is not supported — see [Setup options](#setup-options).
+Call this in your project's `AppConfig.ready()`: the processes of the cluster inherit it when they are forked, and run it themselves when they aren't (the default on Linux). Zero-code activation through the `opentelemetry-instrument` CLI is not supported — see [Setup options](#setup-options).
 
 ## Capabilities
 
