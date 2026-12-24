@@ -58,10 +58,12 @@ python = ">=3.12,<4.0"
 
 [tool.poetry.group.dev.dependencies]
 coverage = "~=7.13"
-pyrefly = "~=0.64"
+pyrefly = "~=1.5"
 ruff = "^0.15.2"
-mypy = "^1.20.2"
-django-stubs = "~=6.0"
+django-stubs = "~=6.1"
+mutmut = "~=3.10"
+pytest-django = "~=4.14"
+pytest-xdist = "~=3.8"
 unittest-xml-reporting = "~=4.0"
 opentelemetry-sdk = ">=1.41,<2.0"
 opentelemetry-test-utils = ">=0.62b1,<1.0"
@@ -95,19 +97,33 @@ ignore = [
     "D212",
 ]
 
-[tool.pyrefly.errors]
-bad-override-param-name = false
-
+# It has to stay without errors: mutmut stops when a file that it mutates already
+# has one, and discards without a test the mutants that add one.
 [tool.pyrefly]
 python-version = "3.12"
 project-includes = ["opentelemetry_instrumentation_django_q2"]
-project-excludes = [
-    "**/migrations/**",
-    "**/__pycache__",
-    "**/*venv/**",
-    ".github/workflows/test_pypi_publish.py",
-    ".github/workflows/check_wheel_metadata.py",
-]
-check-unannotated-defs = false
 infer-return-types = "checked"
-permissive-ignores = true
+
+# Only for the mutants: the tests run with `manage.py test`.
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "tests.testapp.settings"
+python_files = "test_*.py"
+addopts = "-p no:cacheprovider"
+
+# See `scripts/mutate.sh`, which adds the files to mutate.
+[tool.mutmut]
+source_paths = ["opentelemetry_instrumentation_django_q2/"]
+also_copy = ["conftest.py", "manage.py"]
+# mutmut first makes the tests fail on purpose, which leaves the library half
+# instrumented. With "fork" each mutant would inherit that, and count as caught.
+process_isolation = "forkserver"
+pytest_add_cli_args_test_selection = ["tests/"]
+# it interrupts the library at each of its lines, which mutmut moves and renames
+pytest_add_cli_args = ["--deselect=tests/test_enqueue_signals.py::InterruptedAtAnyLineTests"]
+pytest_add_cli_args_clean_run = ["-n", "auto"]
+pytest_add_cli_args_stats_run = ["-n", "auto"]
+type_check_command = ["pyrefly", "check", "--output-format=json"]
+do_not_mutate_patterns = ['^\s*_logger\.(debug|info|warning|error|exception|critical)\(']
+# (what the tests take + 10 seconds, because each mutant creates its database) * 3
+timeout_constant = 10.0
+timeout_multiplier = 3.0

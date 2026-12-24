@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from timeit import default_timer
 from unittest import mock
 
 import django_q.tasks
 from django.test import TestCase
 from django_q.signals import post_execute_in_worker, pre_execute
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.test.test_base import TestBase
 
-from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
+from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor, __version__
+from opentelemetry_instrumentation_django_q2.instrumentor import _SCHEMA_URL
 from opentelemetry_instrumentation_django_q2.utils import OTEL_CARRIER_KEY
 
 SCOPE = "opentelemetry_instrumentation_django_q2.instrumentor"
@@ -67,6 +71,28 @@ class TaskDurationHistogramTests(TestBase, TestCase):
         # configured Q_CLUSTER name — same value the consumer side sees once
         # django-q2's pusher stamps `task["cluster"]` server-side.
         self.assertEqual(point.attributes["messaging.destination.name"], "test-cluster")
+
+    def test_point_is_the_time_the_task_took(self):
+        started = default_timer()
+        django_q.tasks.async_task("tests.fixtures.sleepy", 0.05, sync=True)
+        elapsed = default_timer() - started
+
+        (point,) = _data_points(self._read_histogram())
+        self.assertGreaterEqual(point.sum, 0.05)
+        self.assertLessEqual(point.sum, elapsed)
+
+    def test_meter_provider_of_the_user_gets_the_metrics(self):
+        # Not the global one, which is where they go without the argument.
+        reader = InMemoryMetricReader()
+        self.instrumentor.uninstrument()
+        self.instrumentor.instrument(meter_provider=MeterProvider(metric_readers=[reader]))
+
+        django_q.tasks.async_task("tests.fixtures.noop", sync=True)
+
+        (resource,) = reader.get_metrics_data().resource_metrics
+        (scope,) = resource.scope_metrics
+        self.assertEqual({metric.name for metric in scope.metrics}, {HISTOGRAM_NAME, PUBLISH_HISTOGRAM_NAME})
+        self.assertEqual((scope.scope.version, scope.scope.schema_url), (__version__, _SCHEMA_URL))
 
     def test_failed_task_records_status_error(self):
         # Async-mode failure: worker.py sets task["success"]=False *before* firing

@@ -124,6 +124,7 @@ class DependencyCheckTests(TestCase):
                     delattr(django_q.signals, name)
                     instrumentor.instrument()
 
+                self.assertIn("django-q2-full-of-juice >= 0.5.0", logs.output[0])
                 self.assertIn("overwritten by django-q2", logs.output[0])
                 self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
                 self.assertIs(django_q.tasks.async_task, original_async_task)
@@ -149,6 +150,7 @@ class SchemaURLTests(TestBase, TestCase):
         spans = self.memory_exporter.get_finished_spans()
         producer = next(s for s in spans if s.kind == trace.SpanKind.PRODUCER)
         consumer = next(s for s in spans if s.kind == trace.SpanKind.CONSUMER)
+        self.assertEqual(producer.instrumentation_scope.version, __version__)
         self.assertEqual(producer.instrumentation_scope.schema_url, _SCHEMA_URL)
         self.assertEqual(consumer.instrumentation_scope.schema_url, _SCHEMA_URL)
         # The constant itself must be a real opentelemetry.io schema URL; this

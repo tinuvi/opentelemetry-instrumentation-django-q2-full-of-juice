@@ -1,17 +1,14 @@
-from __future__ import annotations
+"""Only for pytest, which runs the tests of the mutants. See `scripts/mutate.sh`."""
 
 import os
 
-os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tests.testapp.settings")
+import pytest
 
-import django  # noqa: E402
 
-django.setup()
+@pytest.fixture(scope="session")
+def django_db_modify_db_settings():
+    # Mutants are tested at the same time: a database for each process.
+    from django.db import connections
 
-from django.test.runner import DiscoverRunner  # noqa: E402
-from django.test.utils import _TestState, setup_test_environment  # noqa: E402
-
-if not hasattr(_TestState, "saved_data"):
-    setup_test_environment()
-    _runner = DiscoverRunner(verbosity=0, keepdb=True)
-    _runner.setup_databases()
+    for alias in connections:
+        connections[alias].settings_dict["TEST"]["NAME"] = f"test_{alias}_{os.uname().nodename}_{os.getpid()}"

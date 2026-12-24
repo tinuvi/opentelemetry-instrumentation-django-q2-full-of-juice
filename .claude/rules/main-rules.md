@@ -13,6 +13,7 @@ Imperative guidance for working on the project. Follow these end-to-end on every
 - Write a test for every implementation change. No exception for "trivial" fixes.
 - Use parameterized logging only: `_logger.info("Message %s", value)`. Do **not** pre-format log strings with f-strings, `%`, or `.format()`.
 - When you see `getLogger(__name__)`, change it to `getLogger("opentelemetry_instrumentation_django_q2")`.
+- Let `pyrefly` infer the types, and annotate only what it can't. Keep it at zero errors: `mutmut` stops when a file it mutates already has one.
 
 ## Updating poetry settings
 
@@ -39,6 +40,7 @@ Imperative guidance for working on the project. Follow these end-to-end on every
     ```bash
     docker compose run --remove-orphans --rm integration-tests
     ```
+- Run the `mutation-testing` command on the functions of `./opentelemetry_instrumentation_django_q2/` you added or changed, and close the gaps it finds before declaring the change complete.
 - Before considering a task fully completed, analyze the **Playwright E2E** where specs live under `./playwright/tests/`. Consider adding crucial features. Don't replicate what's been tested in Python, but only vital aspects of the library.
 - Run the whole Playwright suite before declaring a change complete. See `./playwright/README.md` for the exact commands.
 

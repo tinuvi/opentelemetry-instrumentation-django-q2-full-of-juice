@@ -289,9 +289,9 @@ class ProducerExtraAttributeTests(TestBase):
         self.assertNotIn("django_q2.hook", span.attributes)
 
     def test_iter_count_attribute_set_when_positive_int(self):
-        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 5})
+        self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 1})
         span = self.memory_exporter.get_finished_spans()[0]
-        self.assertEqual(span.attributes["django_q2.iter_count"], 5)
+        self.assertEqual(span.attributes["django_q2.iter_count"], 1)
 
     def test_iter_count_skipped_for_zero(self):
         self._publish({"id": "x", "func": "f", "args": (), "kwargs": {}, "iter_count": 0})

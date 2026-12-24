@@ -15,7 +15,7 @@ from opentelemetry import trace
 from opentelemetry.instrumentation.dependencies import DependencyConflict
 from opentelemetry.instrumentation.instrumentor import BaseInstrumentor
 from opentelemetry.instrumentation.utils import unwrap
-from opentelemetry.metrics import get_meter
+from opentelemetry.metrics import Histogram, get_meter
 from opentelemetry.propagate import extract, inject
 from opentelemetry.semconv._incubating.attributes.messaging_attributes import (
     MESSAGING_CLIENT_ID,
@@ -180,7 +180,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # `_on_post_chain_progress`. Holds the consumer-context attach token so
         # the next link's PRODUCER span lands as a child of the previous link's
         # CONSUMER span — matching the in-task async_task cascade shape.
-        self._chain_progress_tokens: dict[str, object] = {}
+        self._chain_progress_tokens: dict[str, contextvars.Token[context_api.Context]] = {}
 
     def instrumentation_dependencies(self) -> Collection[str]:
         return _instruments
@@ -211,7 +211,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         )
 
         tracer_provider = kwargs.get("tracer_provider")
-        self._tracer = trace.get_tracer(
+        self._tracer: trace.Tracer = trace.get_tracer(
             __name__,
             __version__,
             tracer_provider,
@@ -226,7 +226,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # so dashboards built for "task duration by queue" port directly. We pick
         # `django_q2.task.duration` over Celery's `flower.task.runtime.seconds`
         # because the latter name leaks the Flower UI's lineage, not the framework.
-        self._task_duration_histogram = meter.create_histogram(
+        self._task_duration_histogram: Histogram = meter.create_histogram(
             name=_TASK_DURATION_METRIC,
             unit="s",
             description="Wall-clock time spent running a django-q2 task in the worker.",
@@ -236,7 +236,7 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # signing roundtrip in async mode, full inline run in sync mode. Celery
         # records only the consumer-side; we expose both so operators can spot a
         # slow broker (publish.duration high, task.duration normal) vs slow workers.
-        self._task_publish_duration_histogram = meter.create_histogram(
+        self._task_publish_duration_histogram: Histogram = meter.create_histogram(
             name=_PUBLISH_DURATION_METRIC,
             unit="s",
             description="Wall-clock time spent publishing a django-q2 task from the producer.",

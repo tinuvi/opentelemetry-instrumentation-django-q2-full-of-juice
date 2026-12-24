@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import sys
 from unittest import mock
 
 from django_q.signals import post_execute_in_worker, pre_execute
-from opentelemetry import trace
+from opentelemetry import baggage, trace
 from opentelemetry.test.test_base import TestBase
 from opentelemetry.trace.status import StatusCode
 
@@ -83,6 +84,27 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertEqual(span.attributes["django_q2.group"], "reports")
         self.assertEqual(span.attributes["messaging.message.conversation_id"], "reports")
         self.assertEqual(span.attributes["django_q2.func"], "tests.fixtures.noop")
+
+    def test_destination_is_the_configured_cluster_when_the_task_names_none(self):
+        # Sync mode: the pusher, which stamps the cluster, isn't there.
+        task = self._build_task()
+        del task["cluster"]
+
+        pre_execute.send(sender="django_q", func=lambda: None, task=task)
+        post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
+
+        (consumer,) = self.memory_exporter.get_finished_spans()
+        self.assertEqual(consumer.attributes["messaging.destination.name"], "test-cluster")
+
+    def test_task_runs_with_the_baggage_of_the_caller(self):
+        task = self._build_task()
+        task[OTEL_CARRIER_KEY]["baggage"] = "tenant=acme"
+
+        pre_execute.send(sender="django_q", func=lambda: None, task=task)
+        self.assertEqual(baggage.get_baggage("tenant"), "acme")
+
+        post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
+        self.assertIsNone(baggage.get_baggage("tenant"))
 
     def test_pre_execute_omits_conversation_id_when_no_group(self):
         task = self._build_task()  # no group override
@@ -364,8 +386,6 @@ class PostExecuteInWorkerEndTests(TestBase):
         try:
             raise RuntimeError("boom-live")
         except RuntimeError:
-            import sys
-
             live_exc_info = sys.exc_info()
 
         # `task["result"]` carries a deliberately *different* message: nothing
@@ -401,8 +421,6 @@ class PostExecuteInWorkerEndTests(TestBase):
             except ValueError as inner:
                 raise RuntimeError("outer-failure") from inner
         except RuntimeError:
-            import sys
-
             live_exc_info = sys.exc_info()
 
         post_execute_in_worker.send(
@@ -424,6 +442,44 @@ class PostExecuteInWorkerEndTests(TestBase):
         self.assertIn("outer-failure", messages)
         self.assertIn("inner-cause", messages)
 
+    def test_failure_follows_the_chain_as_python_does(self):
+        def raised_while_handling_another():
+            try:
+                raise ValueError("inner")
+            except ValueError:
+                raise RuntimeError("outer")
+
+        def raised_from_none():
+            try:
+                raise ValueError("inner")
+            except ValueError:
+                raise RuntimeError("outer") from None
+
+        def causes_in_a_circle():
+            outer, inner = RuntimeError("outer"), ValueError("inner")
+            outer.__cause__, inner.__cause__ = inner, outer
+            raise outer
+
+        for fail, expected in (
+            (raised_while_handling_another, ["RuntimeError", "ValueError"]),
+            (raised_from_none, ["RuntimeError"]),
+            (causes_in_a_circle, ["RuntimeError", "ValueError"]),
+        ):
+            with self.subTest(fail.__name__):
+                self.memory_exporter.clear()
+                task = self._build_task()
+                pre_execute.send(sender="django_q", func=lambda: None, task=task)
+                try:
+                    fail()
+                except RuntimeError:
+                    exc_info = sys.exc_info()
+                post_execute_in_worker.send(
+                    sender="django_q", func=None, task={**task, "success": False}, exc_info=exc_info
+                )
+
+                (consumer,) = self.memory_exporter.get_finished_spans()
+                self.assertEqual([event.attributes["exception.type"] for event in consumer.events], expected)
+
     def test_failure_with_python_3_11_note_records_note(self):
         # PEP 678 `add_note()` lets callers attach extra context to an exception
         # (added in Python 3.11). The SDK's `record_exception` surfaces those
@@ -439,8 +495,6 @@ class PostExecuteInWorkerEndTests(TestBase):
                 exc.add_note("retryable=True")
             raise exc
         except RuntimeError:
-            import sys
-
             live_exc_info = sys.exc_info()
 
         post_execute_in_worker.send(

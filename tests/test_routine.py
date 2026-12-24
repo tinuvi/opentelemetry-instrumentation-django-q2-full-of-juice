@@ -35,6 +35,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.test.test_base import TestBase
 
 from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
+from opentelemetry_instrumentation_django_q2.routine import _silence, _silence_django_q_query
 
 QUEUE, SCHEDULE, TASK = (model._meta.db_table for model in (OrmQ, Schedule, Task))
 
@@ -286,6 +287,17 @@ class QueryTests(_RoutineTestCase, SimpleTestCase):
         with connection.execute_wrapper(lambda *_: enabled.append(is_instrumentation_enabled())):
             CursorWrapper(mock.Mock(), connection).execute(sql=self.queue_query)
         self.assertEqual(enabled, [False])
+
+    def test_call_goes_through_as_it_came(self):
+        for process_name in (self.process_name, "MainProcess"):
+            self.rename_process(process_name)
+            for wrapper in (_silence, _silence_django_q_query):
+                for sql in (self.queue_query, "SELECT 1"):
+                    with self.subTest(process_name=process_name, wrapper=wrapper.__name__, sql=sql):
+                        wrapped = mock.Mock()
+                        result = wrapper(wrapped, None, (sql,), {"params": [1]})
+                        wrapped.assert_called_once_with(sql, params=[1])
+                        self.assertIs(result, wrapped.return_value)
 
     def test_inside_a_span(self):
         with self.span():
