@@ -350,10 +350,10 @@ test.describe('django_q2.timeout — per-task budget', () => {
     }
   });
 
-  test('timeout=0 falls back to Conf.TIMEOUT on consumer (zero is not a real budget)', async ({ request }) => {
+  test('timeout=0 is on neither span, and neither is Conf.TIMEOUT (zero is not a real budget)', async ({ request }) => {
     // Stamping `timeout=0` on the span would mislead "duration ≥ timeout"
-    // alerting (any non-instant task would look over-budget). When the task
-    // dict carries 0, the consumer side rejects it and falls back to Conf.
+    // alerting (any non-instant task would look over-budget). The 60 of the
+    // cluster would be wrong too: the worker doesn't apply it to this task.
     const trigger = unique('e2e-timeout-zero');
 
     const enqueue = await enqueueTask(request, {
@@ -368,8 +368,6 @@ test.describe('django_q2.timeout — per-task budget', () => {
     const consumer = spanByOperation(trace, 'run/tasks_app.tasks.noop');
 
     expect(tag(producer, 'django_q2.timeout')).toBeUndefined();
-    // Conf.TIMEOUT=60 wins on the consumer side because task["timeout"]=0 is
-    // rejected by the positive-int gate.
-    expect(tag(consumer, 'django_q2.timeout')).toBe(60);
+    expect(tag(consumer, 'django_q2.timeout')).toBeUndefined();
   });
 });

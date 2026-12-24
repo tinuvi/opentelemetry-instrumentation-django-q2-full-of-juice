@@ -302,16 +302,12 @@ class PreExecuteConsumerStartTests(TestBase):
         consumer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.CONSUMER)
         self.assertNotIn("django_q2.timeout", consumer.attributes)
 
-    def test_pre_execute_skips_timeout_when_task_value_is_zero_and_no_fallback(self):
-        # `timeout=0` on the task is not a real budget. If Conf has no positive
-        # timeout either, the attribute is absent (we don't pick up the 0).
+    def test_pre_execute_skips_timeout_when_task_value_is_zero(self):
+        # `timeout=0` on the task is not a real budget, and the worker doesn't
+        # apply Conf.TIMEOUT (testapp = 60) to such a task either.
         task = self._build_task(timeout=0)
-        with mock.patch(
-            "opentelemetry_instrumentation_django_q2.instrumentor._read_configured_timeout",
-            return_value=None,
-        ):
-            pre_execute.send(sender="django_q", func=lambda: None, task=task)
-            post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
+        pre_execute.send(sender="django_q", func=lambda: None, task=task)
+        post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
 
         consumer = next(s for s in self.memory_exporter.get_finished_spans() if s.kind == trace.SpanKind.CONSUMER)
         self.assertNotIn("django_q2.timeout", consumer.attributes)
