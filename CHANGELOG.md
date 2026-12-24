@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - Unreleased
+## [0.5.0] - 2026-12-24
 
 **Breaking:** the only library supported is [`django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice), from 0.5.0 on. With such a release installed, what is emitted is the same as with 0.4.0, except for the fix below. If you come from `django-q2`, or from a `django-q2-full-of-juice` older than 0.4.0, the changes in publish timing listed under 0.3.0 now apply to you. From `django-q2`, so does what 0.2.0 lists for the fork: the links of a chain in one trace, one `exception` event per cause, and `django_q2.attempt`.
 
