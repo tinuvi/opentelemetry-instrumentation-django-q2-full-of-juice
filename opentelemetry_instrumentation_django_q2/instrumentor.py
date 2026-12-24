@@ -64,8 +64,6 @@ _BROKER_TYPE = "orm"
 # pre_enqueue time — it survives the pickle/unpickle round-trip through the
 # broker and lets the consumer span report the same value the producer span did.
 _TIMEOUT_STASH_KEY = "_otel_timeout"
-# What django-q2 takes for "this task has no timeout", whatever the cluster's is.
-_NO_TIMEOUT = -1
 
 
 @dataclass(eq=False, slots=True)
@@ -191,15 +189,16 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         conflict = super()._check_dependency_conflicts()
         if conflict is not None:
             return conflict
-        # Installed over django-q2-full-of-juice, `django-q2` overwrites the files
-        # of the `django_q` package and leaves the metadata of both: the version
-        # is right, the code isn't. Without this, `_instrument` would raise, and
-        # from an `AppConfig.ready()` that keeps Django from starting.
-        from django_q import signals
-
-        if hasattr(signals, "post_enqueue") and hasattr(signals, "post_chain_progress"):
-            return None
-        return DependencyConflict(_instruments[0], "a django_q package overwritten by django-q2")
+        # Both distributions ship the files of the `django_q` package. Installing
+        # `django-q2` over django-q2-full-of-juice overwrites them, uninstalling
+        # it removes them, and the metadata still says that the right version is
+        # there. Without this, `_instrument` would raise, and from an
+        # `AppConfig.ready()` that keeps Django from starting.
+        try:
+            from django_q.signals import post_chain_progress, post_enqueue  # noqa: F401
+        except ImportError:
+            return DependencyConflict(_instruments[0], "a django_q package overwritten or removed by django-q2")
+        return None
 
     def _instrument(self, **kwargs) -> None:
         from django_q.signals import (
@@ -760,8 +759,10 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # is present. Stamp only if positive: the default Conf.TIMEOUT is `None`
         # (no enforcement), and `None`/`0` on the span would mislead
         # "duration ≥ timeout" alerting queries.
-        timeouts_of_the_task = (task.get("timeout"), task.get(_TIMEOUT_STASH_KEY))
-        if not any(map(_overrides_timeout, timeouts_of_the_task)) and span.is_recording():
+        #
+        # A `timeout` of the task that isn't positive also leaves the cluster's
+        # aside, such as `-1`, which is no timeout: then there is none to stamp.
+        if task.get("timeout") is None and task.get(_TIMEOUT_STASH_KEY) is None and span.is_recording():
             fallback_timeout = _read_configured_timeout()
             if fallback_timeout is not None:
                 span.set_attribute("django_q2.timeout", fallback_timeout)
@@ -974,14 +975,9 @@ def _is_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _overrides_timeout(value: Any) -> bool:
-    """Whether a task with this `timeout` leaves the one of the cluster aside."""
-    return _is_positive_int(value) or value == _NO_TIMEOUT
-
-
 def _stash_timeout(task: dict) -> None:
     """
-    Copy a `task["timeout"]` that overrides the cluster's into the private `_otel_timeout` slot.
+    Copy the `task["timeout"]` of the caller into the private `_otel_timeout` slot.
 
     django-q2's worker pops `task["timeout"]` before firing `pre_execute` (it
     uses the value as the Sentinel's per-task kill budget), so without this
@@ -989,7 +985,7 @@ def _stash_timeout(task: dict) -> None:
     The stash key survives the pickle/unpickle round-trip through the broker.
     """
     timeout_value = task.get("timeout")
-    if _overrides_timeout(timeout_value):
+    if timeout_value is not None:
         task[_TIMEOUT_STASH_KEY] = timeout_value
 
 

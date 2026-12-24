@@ -24,8 +24,9 @@ sample can install the library from source. See `docker-compose.yml`.
 ## Stack
 
 - **Jaeger all-in-one** (`jaegertracing/all-in-one:1.63.0`) — runs the OTLP receivers
-  (gRPC `:4317`, HTTP `:4318`) and the Query API + UI on `:16686`. No OTel Collector
-  in between; the sample's web and worker push directly into Jaeger via OTLP gRPC.
+  (gRPC `:4317`, HTTP `:4318`) and the Query API + UI on `:16686`. The sample's
+  web and worker push their traces directly into it via OTLP gRPC. Their metrics go
+  to an OTel Collector.
 - **web** — Django `runserver` on `:8000`, exposing `POST /api/enqueue/` and `GET
   /health/`.
 - **worker** — `python manage.py qcluster` with 2 worker processes, and a psycopg
@@ -84,7 +85,7 @@ end-to-end against a real cluster.
 `tasks_app.apps.TasksAppConfig.ready()` runs in every process (web and each forked
 worker), configures a `TracerProvider` with a `SimpleSpanProcessor` + the OTLP gRPC
 exporter, and calls `DjangoQ2Instrumentor().instrument()`. The exporter reads its
-endpoint from `OTEL_EXPORTER_OTLP_ENDPOINT` (set in `docker-compose.yml`).
+endpoint from `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (set in `docker-compose.yml`).
 
 `SimpleSpanProcessor` is used deliberately — it flushes synchronously, so it has no
 background thread to die during django-q2's `fork()`. Production code should use

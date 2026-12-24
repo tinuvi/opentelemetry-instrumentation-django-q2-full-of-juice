@@ -1,5 +1,7 @@
+import sys
 from importlib.metadata import requires
 from importlib.metadata import version as _pkg_version
+from types import ModuleType
 from unittest import mock
 
 import django_q.signals
@@ -108,24 +110,24 @@ class DependencyCheckTests(TestCase):
                 self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
                 self.assertIs(django_q.tasks.async_task, original_async_task)
 
-    def test_files_overwritten_by_django_q2_are_a_conflict_too(self):
-        # Both distributions installed: the metadata of the right one is there,
-        # the signals aren't.
+    def test_files_that_django_q2_overwrote_or_removed_are_a_conflict_too(self):
+        # The metadata of django-q2-full-of-juice is there, its signals aren't.
         original_async_task = django_q.tasks.async_task
-        for name in ("post_enqueue", "post_chain_progress"):
-            with self.subTest(missing=name):
+        of_django_q2 = ModuleType("django_q.signals")
+        of_django_q2.pre_enqueue = django_q.signals.pre_enqueue
+        for case, module in {"overwritten": of_django_q2, "removed": None}.items():
+            with self.subTest(case):
                 instrumentor = DjangoQ2Instrumentor()
                 self.addCleanup(instrumentor.uninstrument)
 
                 with (
-                    mock.patch.object(django_q.signals, name),
+                    mock.patch.dict(sys.modules, {"django_q.signals": module}),
                     self.assertLogs("opentelemetry.instrumentation.instrumentor", level="ERROR") as logs,
                 ):
-                    delattr(django_q.signals, name)
                     instrumentor.instrument()
 
                 self.assertIn("django-q2-full-of-juice >= 0.5.0", logs.output[0])
-                self.assertIn("overwritten by django-q2", logs.output[0])
+                self.assertIn("overwritten or removed by django-q2", logs.output[0])
                 self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
                 self.assertIs(django_q.tasks.async_task, original_async_task)
 

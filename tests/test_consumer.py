@@ -85,6 +85,16 @@ class PreExecuteConsumerStartTests(TestBase):
         self.assertEqual(span.attributes["messaging.message.conversation_id"], "reports")
         self.assertEqual(span.attributes["django_q2.func"], "tests.fixtures.noop")
 
+    def test_destination_is_the_cluster_of_the_task(self):
+        # Not the configured one, which is `test-cluster`.
+        task = self._build_task(cluster="another-cluster")
+
+        pre_execute.send(sender="django_q", func=lambda: None, task=task)
+        post_execute_in_worker.send(sender="django_q", func=None, task={**task, "success": True, "result": None})
+
+        (consumer,) = self.memory_exporter.get_finished_spans()
+        self.assertEqual(consumer.attributes["messaging.destination.name"], "another-cluster")
+
     def test_destination_is_the_configured_cluster_when_the_task_names_none(self):
         # Sync mode: the pusher, which stamps the cluster, isn't there.
         task = self._build_task()

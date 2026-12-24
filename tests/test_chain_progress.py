@@ -72,6 +72,10 @@ class ChainProgressTests(TestBase, TestCase):
 
         self.assertEqual(self.instrumentor._chain_progress_tokens, {})
 
+        # Without an SDK every link is like this. An exception here would stop the chain.
+        post_chain_progress.send(sender="django_q", task=task_no_carrier)
+        post_chain_progress.send(sender="django_q", task=task_empty_carrier)
+
     def test_pre_chain_progress_without_task_id_detaches_immediately(self):
         # Without an id we can't pair the attach with a later post_chain_progress;
         # leaving it attached would leak the consumer context into subsequent

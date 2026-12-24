@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **Breaking:** the only library supported is [`django-q2-full-of-juice`](https://github.com/tinuvi/django-q2-full-of-juice), from 0.5.0 on. With such a release installed, what is emitted is the same as with 0.4.0, except for the fix below. If you come from `django-q2`, or from a `django-q2-full-of-juice` older than 0.4.0, the changes in publish timing listed under 0.3.0 now apply to you. From `django-q2`, so does what 0.2.0 lists for the fork: the links of a chain in one trace, one `exception` event per cause, and `django_q2.attempt`.
 
 ### Removed
-- **Support for the original `django-q2` and for `django-q2-full-of-juice` < 0.5.0.** With either of them, or with `django-q2` installed over the files of the fork, `instrument()` logs an error and instruments nothing. To move from `django-q2`, uninstall it before you install `django-q2-full-of-juice`: both ship the same `django_q` package.
+- **Support for the original `django-q2` and for `django-q2-full-of-juice` < 0.5.0.** With either of them, or when `django-q2` has overwritten or removed the files of the fork, `instrument()` logs an error and instruments nothing. To move from `django-q2`, uninstall it before you install `django-q2-full-of-juice`: both ship the same `django_q` package.
 - What existed only for them: the PRODUCER span opened by the `async_task` wrapper, the near-zero-duration fallback span, and the exception read out of the text of `task["result"]`. A receiver of `post_execute_in_worker` gets the exception itself, and so does the instrumentor. The wrapper stays, as the safety net it has been since 0.3.0.
 - The values of `django_q2.broker.type` other than `"orm"`, which is the only broker `django-q2-full-of-juice` 0.5.0 has. The attribute is still on every span.
 
@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `instruments-any` extra is now `instruments` and lists only `django-q2-full-of-juice>=0.5.0`. It is still not a runtime dependency: install it yourself.
 
 ### Fixed
-- `django_q2.timeout` is no longer on the CONSUMER span of a task enqueued with `timeout=-1`, which has no timeout. It carried the timeout of the cluster.
+- `django_q2.timeout` is no longer on the CONSUMER span of a task enqueued with a `timeout` that isn't positive, such as `-1`, which is no timeout. It carried the timeout of the cluster, and still does on the tasks that an older release has already queued.
 
 ## [0.4.0] - 2026-12-22
 

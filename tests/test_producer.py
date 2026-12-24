@@ -150,8 +150,7 @@ class ProducerSpanLifecycleTests(TestBase, TestCase):
 
         self.assertEqual(captured.get("_otel_timeout"), 120)
 
-    def test_pre_enqueue_does_not_stash_non_positive_timeout(self):
-        # `timeout=0` is not a real budget; we never write a misleading stash.
+    def test_pre_enqueue_stashes_nothing_for_a_task_without_a_timeout(self):
         captured: dict = {}
 
         def grabber(sender, task, **_):
@@ -159,20 +158,24 @@ class ProducerSpanLifecycleTests(TestBase, TestCase):
 
         pre_enqueue.connect(grabber, weak=False)
         try:
-            async_task("tests.fixtures.noop", sync=True, timeout=0)
+            async_task("tests.fixtures.noop", sync=True)
         finally:
             pre_enqueue.disconnect(grabber)
 
+        self.assertIn(OTEL_CARRIER_KEY, captured)
         self.assertNotIn("_otel_timeout", captured)
 
-    def test_task_with_no_timeout_has_none_on_its_spans(self):
-        # `-1` is no timeout: the one of the cluster (60 here) doesn't apply either.
-        async_task("tests.fixtures.noop", sync=True, timeout=-1)
+    def test_task_that_leaves_the_timeout_of_the_cluster_aside_has_none_on_its_spans(self):
+        # `-1` is no timeout. `0` isn't a budget, but the 60 of the cluster doesn't apply either.
+        for timeout in (-1, 0):
+            with self.subTest(timeout=timeout):
+                self.memory_exporter.clear()
+                async_task("tests.fixtures.noop", sync=True, timeout=timeout)
 
-        spans = self.memory_exporter.get_finished_spans()
-        self.assertEqual({span.kind for span in spans}, {trace.SpanKind.PRODUCER, trace.SpanKind.CONSUMER})
-        for span in spans:
-            self.assertNotIn("django_q2.timeout", span.attributes)
+                spans = self.memory_exporter.get_finished_spans()
+                self.assertEqual({span.kind for span in spans}, {trace.SpanKind.PRODUCER, trace.SpanKind.CONSUMER})
+                for span in spans:
+                    self.assertNotIn("django_q2.timeout", span.attributes)
 
     def test_carrier_traceparent_matches_emitted_producer_span(self):
         captured: dict = {}

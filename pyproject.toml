@@ -8,7 +8,7 @@ name = "opentelemetry-instrumentation-django-q2-full-of-juice"
 version = "0.0.0"
 description = "OpenTelemetry instrumentation for django-q2-full-of-juice"
 readme = { file = "README.md", content-type = "text/markdown" }
-license = { file = "LICENSE" }
+license = { text = "MIT" }
 requires-python = ">=3.12"
 authors = [
     {name = "Tinuvi", email = "no-reply@tinuvi.com"}
@@ -114,8 +114,8 @@ addopts = "-p no:cacheprovider"
 [tool.mutmut]
 source_paths = ["opentelemetry_instrumentation_django_q2/"]
 also_copy = ["conftest.py", "manage.py"]
-# mutmut first makes the tests fail on purpose, which leaves the library half
-# instrumented. With "fork" each mutant would inherit that, and count as caught.
+# mutmut first makes a test fail on purpose, which can leave the library half
+# instrumented. With "fork" the mutants inherit that, and can count as caught.
 process_isolation = "forkserver"
 pytest_add_cli_args_test_selection = ["tests/"]
 # it interrupts the library at each of its lines, which mutmut moves and renames

@@ -29,7 +29,7 @@ from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
 DjangoQ2Instrumentor().instrument()
 ```
 
-Call this once, when Django has loaded its apps and before workers fork: your project's `AppConfig.ready()` is the place. Zero-code activation through the `opentelemetry-instrument` CLI is not supported — see [Setup options](#setup-options).
+Call this in your project's `AppConfig.ready()`, which every process of the cluster runs, also when they aren't forked (the default on Linux from Python 3.14 on). Zero-code activation through the `opentelemetry-instrument` CLI is not supported — see [Setup options](#setup-options).
 
 ## Capabilities
 
@@ -37,7 +37,7 @@ A scan-map of what the instrumentor emits and how you turn each piece on. Legend
 
 | Capability | Status | How you get it | E2E proof |
 |---|:---:|---|---|
-| Producer (`PUBLISH`) span bracketing `async_task` — real broker-publish latency | ✅ | call `instrument()` before workers fork | `producer-consumer`, `durations` |
+| Producer (`PUBLISH`) span bracketing `async_task` — real broker-publish latency | ✅ | call `instrument()` in `AppConfig.ready()` | `producer-consumer`, `durations` |
 | The same publish timing for callers that imported `async_task` **before** `instrument()` | ✅ | automatic | `early-import` |
 | Consumer (`PROCESS`) span around task execution | ⚙️ | automatic | `producer-consumer` |
 | Trace-context propagation producer → worker (carrier rides the signed payload) | ⚙️ | automatic | `producer-consumer` |
@@ -61,7 +61,7 @@ End-to-end specs live under `playwright/tests/`; the names above are the spec fi
 
 Pick whichever fits your bootstrap — the instrumentor behaves identically either way.
 
-**Programmatic (default).** Call `instrument()` once before any worker forks; `AppConfig.ready()` is the canonical spot:
+**Programmatic (default).** Call `instrument()` in `AppConfig.ready()`:
 
 ```python
 from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
@@ -137,7 +137,7 @@ Every emitted span carries OpenTelemetry messaging semantic-convention attribute
 | `django_q2.hook` | dotted-path string | only when `task["hook"]` is a string (callable hooks are skipped — see caveats) |
 | `django_q2.iter_count` | positive int | only when `task["iter_count"] > 0` |
 | `django_q2.chain_length` | int | when `task["chain"]` is a list — `len(chain)` |
-| `django_q2.timeout` | positive int (seconds) | per-task budget the Sentinel will enforce. Producer side: only when caller passed `timeout=`. Consumer side: caller value if present, otherwise `Conf.TIMEOUT` from Q_CLUSTER. Absent when the caller passed `timeout=-1`, which is no timeout, and when neither source has a positive value — `None`/`0` are never stamped. |
+| `django_q2.timeout` | positive int (seconds) | per-task budget the Sentinel will enforce. Producer side: only when caller passed `timeout=`. Consumer side: caller value if present, otherwise `Conf.TIMEOUT` from Q_CLUSTER. Only a positive value is stamped: absent when the caller passed another one, such as `-1`, which is no timeout, and when neither source has any. |
 | `django_q2.broker.type` | `"orm"` | the only broker django-q2-full-of-juice has. Span-side only — see "Metrics" notes for why it's not a histogram label. |
 | `django_q2.state` | `"success"` / `"error"` | consumer span only; absent in the sync-error branch where `task["success"]` is unset — mirror of Celery's `celery.state` |
 | `django_q2.attempt` | positive int | only when `task["attempt"]` is set — django-q2 stamps it on every delivery: `1` plus the attempts it has saved for the task. A task that fails and is delivered again goes `1`, `2`, `3`…; after an attempt that saved no row (the worker died before reporting it, the task is `cached`) it is `1` again. Absent in sync mode, where nothing goes through the broker. Stamped on attempt 1 too so dashboards can express `attempt > 1` without disambiguating "no retries" from "never delivered". Not added to histogram labels (same cardinality argument as `django_q2.broker.type`). |
