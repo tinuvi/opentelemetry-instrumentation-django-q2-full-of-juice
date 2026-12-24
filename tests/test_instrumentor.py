@@ -113,9 +113,19 @@ class DependencyCheckTests(TestCase):
     def test_files_that_django_q2_overwrote_or_removed_are_a_conflict_too(self):
         # The metadata of django-q2-full-of-juice is there, its signals aren't.
         original_async_task = django_q.tasks.async_task
-        of_django_q2 = ModuleType("django_q.signals")
-        of_django_q2.pre_enqueue = django_q.signals.pre_enqueue
-        for case, module in {"overwritten": of_django_q2, "removed": None}.items():
+        without_post_enqueue = ModuleType("django_q.signals")
+        without_post_enqueue.post_chain_progress = django_q.signals.post_chain_progress
+        without_post_chain_progress = ModuleType("django_q.signals")
+        without_post_chain_progress.post_enqueue = django_q.signals.post_enqueue
+        without_package = ModuleType("django_q.signals")
+        without_package.__getattr__ = mock.Mock(side_effect=ModuleNotFoundError("No module", name="django_q"))
+        cases = {
+            "overwritten, no post_enqueue": without_post_enqueue,
+            "overwritten, no post_chain_progress": without_post_chain_progress,
+            "removed, the directory is still there": None,
+            "removed, directory included": without_package,
+        }
+        for case, module in cases.items():
             with self.subTest(case):
                 instrumentor = DjangoQ2Instrumentor()
                 self.addCleanup(instrumentor.uninstrument)
@@ -130,6 +140,25 @@ class DependencyCheckTests(TestCase):
                 self.assertIn("overwritten or removed by django-q2", logs.output[0])
                 self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
                 self.assertIs(django_q.tasks.async_task, original_async_task)
+
+    def test_import_error_that_is_not_about_django_q_is_raised(self):
+        # Such as a typo in DJANGO_SETTINGS_MODULE, or a settings file that
+        # imports a package that isn't installed. Not a conflict with django-q2.
+        for error in (ModuleNotFoundError("No module named 'missing'", name="missing"), ImportError("no name")):
+            with self.subTest(error=error):
+                module = ModuleType("django_q.signals")
+                module.__getattr__ = mock.Mock(side_effect=error)
+                instrumentor = DjangoQ2Instrumentor()
+                self.addCleanup(instrumentor.uninstrument)
+
+                with (
+                    mock.patch.dict(sys.modules, {"django_q.signals": module}),
+                    self.assertRaises(ImportError) as raised,
+                ):
+                    instrumentor.instrument()
+
+                self.assertIs(raised.exception, error)
+                self.assertFalse(instrumentor.is_instrumented_by_opentelemetry)
 
 
 class SchemaURLTests(TestBase, TestCase):

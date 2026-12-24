@@ -29,7 +29,7 @@ from opentelemetry_instrumentation_django_q2 import DjangoQ2Instrumentor
 DjangoQ2Instrumentor().instrument()
 ```
 
-Call this in your project's `AppConfig.ready()`, which every process of the cluster runs, also when they aren't forked (the default on Linux from Python 3.14 on). Zero-code activation through the `opentelemetry-instrument` CLI is not supported — see [Setup options](#setup-options).
+Call this in your project's `AppConfig.ready()`: the processes of the cluster inherit it when they are forked, and run it themselves when they aren't (the default on Linux from Python 3.14 on). Zero-code activation through the `opentelemetry-instrument` CLI is not supported — see [Setup options](#setup-options).
 
 ## Capabilities
 

@@ -196,7 +196,11 @@ class DjangoQ2Instrumentor(BaseInstrumentor):
         # `AppConfig.ready()` that keeps Django from starting.
         try:
             from django_q.signals import post_chain_progress, post_enqueue  # noqa: F401
-        except ImportError:
+        except ImportError as error:
+            # That import also loads the settings of Django: what is missing there
+            # is not for this message to explain.
+            if (error.name or "").partition(".")[0] != "django_q":
+                raise
             return DependencyConflict(_instruments[0], "a django_q package overwritten or removed by django-q2")
         return None
 
